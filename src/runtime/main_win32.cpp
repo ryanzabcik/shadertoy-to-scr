@@ -14,6 +14,8 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -21,6 +23,7 @@
 namespace {
 
 using GLchar = char;
+using GLsizeiptr = std::ptrdiff_t;
 using GlCreateShader = GLuint(APIENTRY*)(GLenum);
 using GlShaderSource = void(APIENTRY*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
 using GlCompileShader = void(APIENTRY*)(GLuint);
@@ -28,6 +31,7 @@ using GlGetShaderiv = void(APIENTRY*)(GLuint, GLenum, GLint*);
 using GlGetShaderInfoLog = void(APIENTRY*)(GLuint, GLsizei, GLsizei*, GLchar*);
 using GlCreateProgram = GLuint(APIENTRY*)();
 using GlAttachShader = void(APIENTRY*)(GLuint, GLuint);
+using GlBindAttribLocation = void(APIENTRY*)(GLuint, GLuint, const GLchar*);
 using GlLinkProgram = void(APIENTRY*)(GLuint);
 using GlGetProgramiv = void(APIENTRY*)(GLuint, GLenum, GLint*);
 using GlGetProgramInfoLog = void(APIENTRY*)(GLuint, GLsizei, GLsizei*, GLchar*);
@@ -42,17 +46,31 @@ using GlUniform3f = void(APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat);
 using GlUniform3fv = void(APIENTRY*)(GLint, GLsizei, const GLfloat*);
 using GlUniform4f = void(APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 using GlActiveTexture = void(APIENTRY*)(GLenum);
+using GlGenBuffers = void(APIENTRY*)(GLsizei, GLuint*);
+using GlBindBuffer = void(APIENTRY*)(GLenum, GLuint);
+using GlBufferData = void(APIENTRY*)(GLenum, GLsizeiptr, const void*, GLenum);
+using GlDeleteBuffers = void(APIENTRY*)(GLsizei, const GLuint*);
+using GlEnableVertexAttribArray = void(APIENTRY*)(GLuint);
+using GlVertexAttribPointer = void(APIENTRY*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
+using GlGenVertexArrays = void(APIENTRY*)(GLsizei, GLuint*);
+using GlBindVertexArray = void(APIENTRY*)(GLuint);
+using GlDeleteVertexArrays = void(APIENTRY*)(GLsizei, const GLuint*);
 using WglSwapInterval = BOOL(WINAPI*)(int);
 
+constexpr GLuint kPositionAttribute = 0;
+constexpr GLenum kVertexShader = 0x8B31;
 constexpr GLenum kFragmentShader = 0x8B30;
 constexpr GLenum kCompileStatus = 0x8B81;
 constexpr GLenum kLinkStatus = 0x8B82;
 constexpr GLenum kInfoLogLength = 0x8B84;
 constexpr GLenum kTexture0 = 0x84C0;
+constexpr GLenum kArrayBuffer = 0x8892;
+constexpr GLenum kStaticDraw = 0x88E4;
 constexpr GLenum kClampToEdge = 0x812F;
 constexpr GLenum kTextureCubeMap = 0x8513;
 constexpr GLenum kTextureCubeMapPositiveX = 0x8515;
 constexpr float kSampleRate = 44100.0f;
+constexpr int kMouseDismissDistance = 4;
 
 struct GlApi {
     GlCreateShader create_shader = nullptr;
@@ -62,6 +80,7 @@ struct GlApi {
     GlGetShaderInfoLog get_shader_info_log = nullptr;
     GlCreateProgram create_program = nullptr;
     GlAttachShader attach_shader = nullptr;
+    GlBindAttribLocation bind_attrib_location = nullptr;
     GlLinkProgram link_program = nullptr;
     GlGetProgramiv get_program_iv = nullptr;
     GlGetProgramInfoLog get_program_info_log = nullptr;
@@ -76,6 +95,15 @@ struct GlApi {
     GlUniform3fv uniform_3fv = nullptr;
     GlUniform4f uniform_4f = nullptr;
     GlActiveTexture active_texture = nullptr;
+    GlGenBuffers gen_buffers = nullptr;
+    GlBindBuffer bind_buffer = nullptr;
+    GlBufferData buffer_data = nullptr;
+    GlDeleteBuffers delete_buffers = nullptr;
+    GlEnableVertexAttribArray enable_vertex_attrib_array = nullptr;
+    GlVertexAttribPointer vertex_attrib_pointer = nullptr;
+    GlGenVertexArrays gen_vertex_arrays = nullptr;
+    GlBindVertexArray bind_vertex_array = nullptr;
+    GlDeleteVertexArrays delete_vertex_arrays = nullptr;
     WglSwapInterval swap_interval = nullptr;
 };
 
@@ -94,12 +122,19 @@ struct GlProgram {
     GLint channel_cube_locations[4] = {-1, -1, -1, -1};
 };
 
+struct FullscreenGeometry {
+    GLuint vertex_array = 0;
+    GLuint vertex_buffer = 0;
+    bool uses_vertex_array = false;
+};
+
 struct AppState {
     HWND window = nullptr;
     HDC device_context = nullptr;
     HGLRC gl_context = nullptr;
     GlApi gl;
     GlProgram program;
+    FullscreenGeometry geometry;
     GLuint fallback_2d_texture = 0;
     GLuint fallback_cube_texture = 0;
     std::chrono::steady_clock::time_point start_time;
@@ -116,7 +151,8 @@ struct AppState {
     float mouse_y = 0.0f;
     float mouse_click_x = 0.0f;
     float mouse_click_y = 0.0f;
-    bool mouse_down = false;
+    POINT initial_mouse_position{};
+    bool has_initial_mouse_position = false;
     int frame = 0;
     bool running = true;
 };
@@ -186,6 +222,7 @@ bool load_gl_api(GlApi& gl, std::string& error) {
         !load_gl_function(gl.get_shader_info_log, "glGetShaderInfoLog") ||
         !load_gl_function(gl.create_program, "glCreateProgram") ||
         !load_gl_function(gl.attach_shader, "glAttachShader") ||
+        !load_gl_function(gl.bind_attrib_location, "glBindAttribLocation") ||
         !load_gl_function(gl.link_program, "glLinkProgram") ||
         !load_gl_function(gl.get_program_iv, "glGetProgramiv") ||
         !load_gl_function(gl.get_program_info_log, "glGetProgramInfoLog") ||
@@ -199,11 +236,20 @@ bool load_gl_api(GlApi& gl, std::string& error) {
         !load_gl_function(gl.uniform_3f, "glUniform3f") ||
         !load_gl_function(gl.uniform_3fv, "glUniform3fv") ||
         !load_gl_function(gl.uniform_4f, "glUniform4f") ||
-        !load_gl_function(gl.active_texture, "glActiveTexture")) {
+        !load_gl_function(gl.active_texture, "glActiveTexture") ||
+        !load_gl_function(gl.gen_buffers, "glGenBuffers") ||
+        !load_gl_function(gl.bind_buffer, "glBindBuffer") ||
+        !load_gl_function(gl.buffer_data, "glBufferData") ||
+        !load_gl_function(gl.delete_buffers, "glDeleteBuffers") ||
+        !load_gl_function(gl.enable_vertex_attrib_array, "glEnableVertexAttribArray") ||
+        !load_gl_function(gl.vertex_attrib_pointer, "glVertexAttribPointer")) {
         error = "failed to load required OpenGL functions";
         return false;
     }
     load_optional_gl_function(gl.swap_interval, "wglSwapIntervalEXT");
+    load_optional_gl_function(gl.gen_vertex_arrays, "glGenVertexArrays");
+    load_optional_gl_function(gl.bind_vertex_array, "glBindVertexArray");
+    load_optional_gl_function(gl.delete_vertex_arrays, "glDeleteVertexArrays");
     return true;
 }
 
@@ -246,15 +292,31 @@ bool compile_shader(const GlApi& gl, GLenum type, const std::string& source, GLu
 }
 
 bool create_program(const GlApi& gl, const std::string& fragment_source, GlProgram& program, std::string& error) {
+    const std::string vertex_source =
+        "#version 130\n"
+        "in vec2 stscr_Position;\n"
+        "void main() {\n"
+        "    gl_Position = vec4(stscr_Position, 0.0, 1.0);\n"
+        "}\n";
+
+    GLuint vertex_shader = 0;
     GLuint fragment_shader = 0;
+    if (!compile_shader(gl, kVertexShader, vertex_source, vertex_shader, error)) {
+        error = "vertex shader compilation failed: " + error;
+        return false;
+    }
     if (!compile_shader(gl, kFragmentShader, fragment_source, fragment_shader, error)) {
+        gl.delete_shader(vertex_shader);
         error = "fragment shader compilation failed: " + error;
         return false;
     }
 
     program.id = gl.create_program();
+    gl.attach_shader(program.id, vertex_shader);
     gl.attach_shader(program.id, fragment_shader);
+    gl.bind_attrib_location(program.id, kPositionAttribute, "stscr_Position");
     gl.link_program(program.id);
+    gl.delete_shader(vertex_shader);
     gl.delete_shader(fragment_shader);
 
     GLint status = 0;
@@ -284,6 +346,66 @@ bool create_program(const GlApi& gl, const std::string& fragment_source, GlProgr
     program.channel_cube_locations[2] = gl.get_uniform_location(program.id, "stscr_iChannelCube2");
     program.channel_cube_locations[3] = gl.get_uniform_location(program.id, "stscr_iChannelCube3");
     return true;
+}
+
+bool supports_vertex_arrays(const GlApi& gl) {
+    return gl.gen_vertex_arrays != nullptr && gl.bind_vertex_array != nullptr && gl.delete_vertex_arrays != nullptr;
+}
+
+bool create_fullscreen_geometry(const GlApi& gl, FullscreenGeometry& geometry, std::string& error) {
+    constexpr GLfloat vertices[] = {
+        -1.0f, -1.0f,
+        3.0f, -1.0f,
+        -1.0f, 3.0f,
+    };
+
+    if (supports_vertex_arrays(gl)) {
+        gl.gen_vertex_arrays(1, &geometry.vertex_array);
+        geometry.uses_vertex_array = geometry.vertex_array != 0;
+        if (geometry.uses_vertex_array) {
+            gl.bind_vertex_array(geometry.vertex_array);
+        }
+    }
+
+    gl.gen_buffers(1, &geometry.vertex_buffer);
+    if (geometry.vertex_buffer == 0) {
+        error = "failed to create fullscreen vertex buffer";
+        return false;
+    }
+
+    gl.bind_buffer(kArrayBuffer, geometry.vertex_buffer);
+    gl.buffer_data(kArrayBuffer, sizeof(vertices), vertices, kStaticDraw);
+    gl.enable_vertex_attrib_array(kPositionAttribute);
+    gl.vertex_attrib_pointer(kPositionAttribute, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(GLfloat), nullptr);
+
+    if (geometry.uses_vertex_array) {
+        gl.bind_vertex_array(0);
+    }
+    gl.bind_buffer(kArrayBuffer, 0);
+    return true;
+}
+
+void bind_fullscreen_geometry(const GlApi& gl, const FullscreenGeometry& geometry) {
+    if (geometry.uses_vertex_array) {
+        gl.bind_vertex_array(geometry.vertex_array);
+        return;
+    }
+
+    gl.bind_buffer(kArrayBuffer, geometry.vertex_buffer);
+    gl.enable_vertex_attrib_array(kPositionAttribute);
+    gl.vertex_attrib_pointer(kPositionAttribute, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(GLfloat), nullptr);
+}
+
+void delete_fullscreen_geometry(const GlApi& gl, FullscreenGeometry& geometry) {
+    if (geometry.vertex_buffer != 0 && gl.delete_buffers != nullptr) {
+        gl.delete_buffers(1, &geometry.vertex_buffer);
+        geometry.vertex_buffer = 0;
+    }
+    if (geometry.vertex_array != 0 && gl.delete_vertex_arrays != nullptr) {
+        gl.delete_vertex_arrays(1, &geometry.vertex_array);
+        geometry.vertex_array = 0;
+    }
+    geometry.uses_vertex_array = false;
 }
 
 std::filesystem::path current_executable_path() {
@@ -440,9 +562,8 @@ void apply_frame_limit(AppState& app) {
         return;
     }
 
-    if (!set_swap_interval(app.gl, 1)) {
-        app.sleep_limit_fps = display_refresh_rate(app.device_context);
-    }
+    set_swap_interval(app.gl, 1);
+    app.sleep_limit_fps = display_refresh_rate(app.device_context);
 }
 
 std::tm local_time() {
@@ -517,6 +638,39 @@ void update_viewport_from_window(AppState& app) {
     app.viewport_dirty = true;
 }
 
+void close_screensaver(HWND window) {
+    g_app.running = false;
+    DestroyWindow(window);
+}
+
+void update_mouse_position_from_message(AppState& app, LPARAM l_param) {
+    app.mouse_x = static_cast<float>(GET_X_LPARAM(l_param));
+    app.mouse_y = static_cast<float>(GET_Y_LPARAM(l_param));
+}
+
+void record_initial_mouse_position(HWND window, AppState& app) {
+    POINT cursor{};
+    if (GetCursorPos(&cursor) != FALSE) {
+        ScreenToClient(window, &cursor);
+    }
+    app.initial_mouse_position = cursor;
+    app.mouse_x = static_cast<float>(cursor.x);
+    app.mouse_y = static_cast<float>(cursor.y);
+    app.has_initial_mouse_position = true;
+}
+
+bool should_dismiss_for_mouse_move(HWND window, AppState& app, LPARAM l_param) {
+    if (!app.has_initial_mouse_position) {
+        record_initial_mouse_position(window, app);
+        return false;
+    }
+
+    const int x = GET_X_LPARAM(l_param);
+    const int y = GET_Y_LPARAM(l_param);
+    return std::abs(x - app.initial_mouse_position.x) > kMouseDismissDistance ||
+           std::abs(y - app.initial_mouse_position.y) > kMouseDismissDistance;
+}
+
 void render_frame(AppState& app) {
     if (app.viewport_dirty) {
         glViewport(0, 0, app.viewport_width, app.viewport_height);
@@ -524,12 +678,8 @@ void render_frame(AppState& app) {
     }
     app.gl.use_program(app.program.id);
     update_shadertoy_uniforms(app);
-    glBegin(GL_TRIANGLE_STRIP);
-    glVertex2f(-1.0f, -1.0f);
-    glVertex2f(1.0f, -1.0f);
-    glVertex2f(-1.0f, 1.0f);
-    glVertex2f(1.0f, 1.0f);
-    glEnd();
+    bind_fullscreen_geometry(app.gl, app.geometry);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
     SwapBuffers(app.device_context);
 
     if (app.sleep_limit_fps != 0) {
@@ -548,20 +698,20 @@ void render_frame(AppState& app) {
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
     switch (message) {
         case WM_KEYDOWN:
-            g_app.running = false;
-            DestroyWindow(window);
+        case WM_SYSKEYDOWN:
+            close_screensaver(window);
             return 0;
         case WM_LBUTTONDOWN:
-            SetCapture(window);
-            g_app.mouse_down = true;
-            g_app.mouse_x = static_cast<float>(GET_X_LPARAM(l_param));
-            g_app.mouse_y = static_cast<float>(GET_Y_LPARAM(l_param));
-            g_app.mouse_click_x = g_app.mouse_x;
-            g_app.mouse_click_y = g_app.mouse_y;
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_MOUSEWHEEL:
+            close_screensaver(window);
             return 0;
         case WM_MOUSEMOVE:
-            g_app.mouse_x = static_cast<float>(GET_X_LPARAM(l_param));
-            g_app.mouse_y = static_cast<float>(GET_Y_LPARAM(l_param));
+            update_mouse_position_from_message(g_app, l_param);
+            if (should_dismiss_for_mouse_move(window, g_app, l_param)) {
+                close_screensaver(window);
+            }
             return 0;
         case WM_SIZE:
             g_app.viewport_width = std::max<GLsizei>(1, static_cast<GLsizei>(LOWORD(l_param)));
@@ -569,18 +719,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w_param, LPARAM l
             g_app.viewport_dirty = true;
             return 0;
         case WM_LBUTTONUP:
-            ReleaseCapture();
-            g_app.mouse_down = false;
-            g_app.mouse_x = static_cast<float>(GET_X_LPARAM(l_param));
-            g_app.mouse_y = static_cast<float>(GET_Y_LPARAM(l_param));
-            g_app.mouse_click_x = -std::abs(g_app.mouse_click_x);
-            g_app.mouse_click_y = -std::abs(g_app.mouse_click_y);
+            update_mouse_position_from_message(g_app, l_param);
             return 0;
-        case WM_RBUTTONDOWN:
-        case WM_MBUTTONDOWN:
         case WM_CLOSE:
-            g_app.running = false;
-            DestroyWindow(window);
+            close_screensaver(window);
             return 0;
         case WM_DESTROY:
             g_app.running = false;
@@ -633,6 +775,7 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
     if (!create_saver_window(instance, app.window, error)) {
         return false;
     }
+    record_initial_mouse_position(app.window, app);
     if (!create_gl_context(app.window, app.device_context, app.gl_context, error)) {
         return false;
     }
@@ -643,6 +786,9 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
     app.frame_limit = package.frame_limit;
     apply_frame_limit(app);
     if (!create_program(app.gl, package.shader_source, app.program, error)) {
+        return false;
+    }
+    if (!create_fullscreen_geometry(app.gl, app.geometry, error)) {
         return false;
     }
     app.fallback_2d_texture = create_fallback_texture();
@@ -657,6 +803,7 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
 }
 
 void cleanup(AppState& app) {
+    delete_fullscreen_geometry(app.gl, app.geometry);
     if (app.program.id != 0 && app.gl.delete_program != nullptr) {
         app.gl.delete_program(app.program.id);
         app.program.id = 0;
