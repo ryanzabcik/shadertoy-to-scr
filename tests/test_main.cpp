@@ -147,13 +147,18 @@ void test_package_round_trip() {
     auto write_result = stscr::util::write_binary_file(temp, runtime);
     expect(write_result.ok, "fake runtime written");
 
-    const stscr::package::ShaderPackage package{"translated shader"};
+    const stscr::package::ShaderPackage package{
+        "translated shader",
+        {stscr::package::FrameLimitMode::Fixed, 30},
+    };
     const auto packaged = stscr::package::append_package_to_executable(temp, output, package);
     expect(packaged.ok, "package appended to executable");
 
     const auto read = stscr::package::read_package_from_executable(output);
     expect(read.ok, "package read from executable");
     expect(read.package.shader_source == package.shader_source, "shader source survives package round trip");
+    expect(read.package.frame_limit.mode == stscr::package::FrameLimitMode::Fixed, "frame limit mode round trips");
+    expect(read.package.frame_limit.target_fps == 30, "fixed FPS target round trips");
 
     std::filesystem::remove(temp);
     std::filesystem::remove(output);

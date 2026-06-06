@@ -42,6 +42,7 @@ using GlUniform3f = void(APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat);
 using GlUniform3fv = void(APIENTRY*)(GLint, GLsizei, const GLfloat*);
 using GlUniform4f = void(APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 using GlActiveTexture = void(APIENTRY*)(GLenum);
+using WglSwapInterval = BOOL(WINAPI*)(int);
 
 constexpr GLenum kFragmentShader = 0x8B30;
 constexpr GLenum kCompileStatus = 0x8B81;
@@ -75,6 +76,7 @@ struct GlApi {
     GlUniform3fv uniform_3fv = nullptr;
     GlUniform4f uniform_4f = nullptr;
     GlActiveTexture active_texture = nullptr;
+    WglSwapInterval swap_interval = nullptr;
 };
 
 struct GlProgram {
@@ -102,6 +104,8 @@ struct AppState {
     GLuint fallback_cube_texture = 0;
     std::chrono::steady_clock::time_point start_time;
     std::chrono::steady_clock::time_point previous_frame_time;
+    std::chrono::steady_clock::time_point next_frame_time;
+    stscr::package::FrameLimit frame_limit;
     float mouse_x = 0.0f;
     float mouse_y = 0.0f;
     float mouse_click_x = 0.0f;
@@ -125,6 +129,11 @@ bool load_gl_function(T& target, const char* name) {
     static_assert(sizeof(target) == sizeof(proc), "OpenGL function pointer size mismatch");
     std::memcpy(&target, &proc, sizeof(target));
     return true;
+}
+
+template <typename T>
+void load_optional_gl_function(T& target, const char* name) {
+    load_gl_function(target, name);
 }
 
 bool load_gl_api(GlApi& gl, std::string& error) {
@@ -152,6 +161,7 @@ bool load_gl_api(GlApi& gl, std::string& error) {
         error = "failed to load required OpenGL functions";
         return false;
     }
+    load_optional_gl_function(gl.swap_interval, "wglSwapIntervalEXT");
     return true;
 }
 
@@ -248,15 +258,15 @@ std::filesystem::path current_executable_path() {
     }
 }
 
-std::string load_embedded_or_default_shader() {
+stscr::package::ShaderPackage load_embedded_or_default_package() {
     const auto package = stscr::package::read_package_from_executable(current_executable_path());
     if (package.ok) {
-        return package.package.shader_source;
+        return package.package;
     }
 
     const auto translated = stscr::shader::translate_fragment_shader(stscr::package::default_shader_source());
     if (translated.ok) {
-        return translated.glsl_source;
+        return {translated.glsl_source, {}};
     }
     return {};
 }
@@ -348,6 +358,15 @@ void bind_channel_textures(const AppState& app) {
     }
 }
 
+void apply_frame_limit(const GlApi& gl, stscr::package::FrameLimit frame_limit) {
+    if (gl.swap_interval == nullptr) {
+        return;
+    }
+
+    const int interval = frame_limit.mode == stscr::package::FrameLimitMode::Display ? 1 : 0;
+    gl.swap_interval(interval);
+}
+
 std::tm local_time() {
     std::tm output{};
     const std::time_t now = std::time(nullptr);
@@ -420,6 +439,18 @@ void render_frame(AppState& app) {
     glVertex2f(1.0f, 1.0f);
     glEnd();
     SwapBuffers(app.device_context);
+
+    if (app.frame_limit.mode == stscr::package::FrameLimitMode::Fixed && app.frame_limit.target_fps != 0) {
+        const auto frame_duration = std::chrono::duration<double>(1.0 / app.frame_limit.target_fps);
+        app.next_frame_time += std::chrono::duration_cast<std::chrono::steady_clock::duration>(frame_duration);
+        const auto now = std::chrono::steady_clock::now();
+        if (app.next_frame_time > now) {
+            Sleep(static_cast<DWORD>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(app.next_frame_time - now).count()));
+        } else {
+            app.next_frame_time = now;
+        }
+    }
 }
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
@@ -511,7 +542,10 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
     if (!load_gl_api(app.gl, error)) {
         return false;
     }
-    if (!create_program(app.gl, load_embedded_or_default_shader(), app.program, error)) {
+    auto package = load_embedded_or_default_package();
+    app.frame_limit = package.frame_limit;
+    apply_frame_limit(app.gl, app.frame_limit);
+    if (!create_program(app.gl, package.shader_source, app.program, error)) {
         return false;
     }
     app.fallback_2d_texture = create_fallback_texture();
@@ -519,6 +553,7 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
 
     app.start_time = std::chrono::steady_clock::now();
     app.previous_frame_time = app.start_time;
+    app.next_frame_time = app.start_time;
     return true;
 }
 

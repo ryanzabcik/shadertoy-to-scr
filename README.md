@@ -60,6 +60,13 @@ By default, the packager looks for `stscr_runtime.exe` next to `stscr_packager.e
   --output .\build\minimal.scr
 ```
 
+Frame rate syncs to the display by default. Package a fixed cap or unlock rendering with:
+
+```powershell
+.\build\stscr_packager.exe .\examples\minimal.frag --fps 30
+.\build\stscr_packager.exe .\examples\minimal.frag --unlock-fps
+```
+
 Run it:
 
 ```powershell
@@ -84,6 +91,4 @@ To install it, copy the generated `.scr` somewhere Windows can load screensavers
 
 The channel samplers are currently bound to neutral 1x1 fallback textures. That means shaders that reference channels can compile, but real Shadertoy texture/video/cubemap inputs still need package metadata and loader support.
 
-The translator targets GLSL 1.30, uses an explicit fragment output, rewrites Shadertoy channel texture calls through compatibility helpers, and normalizes common implicit vector truncations such as assigning a known `vec3` expression to a `vec2`.
-
-Preview mode (`/p`), configuration UI, buffers, audio shaders, keyboard input, real cubemap assets, real channel assets, and multipass rendering are not implemented yet.
+Buffers, audio shaders, keyboard input, real cubemap assets, real channel assets, and multipass rendering are not implemented yet.

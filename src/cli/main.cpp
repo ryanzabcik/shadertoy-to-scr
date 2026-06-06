@@ -20,12 +20,13 @@ namespace {
 void print_usage() {
     std::cerr
         << "Usage:\n"
-        << "  stscr_packager --shader <shader.frag> [--runtime <runtime.exe>] [--output <shader.scr>]\n"
-        << "  stscr_packager <shader.frag> [--runtime <runtime.exe>] [--output <shader.scr>]\n"
+        << "  stscr_packager --shader <shader.frag> [--runtime <runtime.exe>] [--output <shader.scr>] [--fps <rate>|--unlock-fps]\n"
+        << "  stscr_packager <shader.frag> [--runtime <runtime.exe>] [--output <shader.scr>] [--fps <rate>|--unlock-fps]\n"
         << "\n"
         << "Defaults:\n"
         << "  --runtime resolves to stscr_runtime.exe in the same directory as stscr_packager.exe.\n"
         << "  --output resolves to the shader path with a .scr extension.\n"
+        << "  frame rate syncs to the display unless --fps or --unlock-fps is set.\n"
         << "\n"
         << "The shader must define Shadertoy's mainImage(out vec4 fragColor, in vec2 fragCoord).\n";
 }
@@ -34,7 +35,25 @@ struct Arguments {
     std::filesystem::path runtime;
     std::filesystem::path shader;
     std::filesystem::path output;
+    stscr::package::FrameLimit frame_limit;
 };
+
+bool parse_fps(const std::string& value, std::uint32_t& fps) {
+    std::size_t parsed = 0;
+    unsigned long result = 0;
+    try {
+        result = std::stoul(value, &parsed, 10);
+    } catch (...) {
+        return false;
+    }
+
+    if (parsed != value.size() || result == 0 || result > 1000) {
+        return false;
+    }
+
+    fps = static_cast<std::uint32_t>(result);
+    return true;
+}
 
 std::filesystem::path executable_directory(char** argv) {
 #if defined(_WIN32)
@@ -82,6 +101,23 @@ bool parse_arguments(int argc, char** argv, Arguments& arguments) {
             if (!require_value(arguments.output)) {
                 return false;
             }
+        } else if (arg == "--fps") {
+            if (i + 1 >= argc) {
+                return false;
+            }
+            std::uint32_t fps = 0;
+            if (!parse_fps(argv[++i], fps) ||
+                arguments.frame_limit.mode == stscr::package::FrameLimitMode::Unlocked) {
+                return false;
+            }
+            arguments.frame_limit.mode = stscr::package::FrameLimitMode::Fixed;
+            arguments.frame_limit.target_fps = fps;
+        } else if (arg == "--unlock-fps") {
+            if (arguments.frame_limit.mode == stscr::package::FrameLimitMode::Fixed) {
+                return false;
+            }
+            arguments.frame_limit.mode = stscr::package::FrameLimitMode::Unlocked;
+            arguments.frame_limit.target_fps = 0;
         } else if (arg == "--help" || arg == "-h") {
             return false;
         } else if (!arg.empty() && arg[0] != '-' && arguments.shader.empty()) {
@@ -146,7 +182,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const stscr::package::ShaderPackage package{translated.glsl_source};
+    const stscr::package::ShaderPackage package{translated.glsl_source, arguments.frame_limit};
     const auto written = stscr::package::append_package_to_executable(arguments.runtime, arguments.output, package);
     if (!written.ok) {
         std::cerr << "error: " << written.error << '\n';

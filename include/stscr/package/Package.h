@@ -6,8 +6,20 @@
 
 namespace stscr::package {
 
+enum class FrameLimitMode : std::uint32_t {
+    Display = 0,
+    Fixed = 1,
+    Unlocked = 2,
+};
+
+struct FrameLimit {
+    FrameLimitMode mode = FrameLimitMode::Display;
+    std::uint32_t target_fps = 0;
+};
+
 struct ShaderPackage {
     std::string shader_source;
+    FrameLimit frame_limit;
 };
 
 struct PackageReadResult {

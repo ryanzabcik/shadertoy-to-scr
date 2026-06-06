@@ -11,7 +11,7 @@ namespace {
 
 constexpr std::array<char, 8> kPayloadMagic = {'S', 'T', 'S', 'C', 'R', 'P', 'K', 'G'};
 constexpr std::array<char, 8> kFooterMagic = {'S', 'T', 'S', 'C', 'R', 'F', 'T', 'R'};
-constexpr std::uint32_t kPackageVersion = 1;
+constexpr std::uint32_t kPackageVersion = 2;
 constexpr std::size_t kFooterSize = 16;
 
 void append_u32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
@@ -51,12 +51,29 @@ bool bytes_match(const std::vector<std::uint8_t>& bytes, std::size_t offset, con
 
 std::vector<std::uint8_t> serialize_package(const ShaderPackage& package) {
     std::vector<std::uint8_t> payload;
-    payload.reserve(20 + package.shader_source.size());
+    payload.reserve(28 + package.shader_source.size());
     payload.insert(payload.end(), kPayloadMagic.begin(), kPayloadMagic.end());
     append_u32(payload, kPackageVersion);
     append_u64(payload, static_cast<std::uint64_t>(package.shader_source.size()));
     payload.insert(payload.end(), package.shader_source.begin(), package.shader_source.end());
+    append_u32(payload, static_cast<std::uint32_t>(package.frame_limit.mode));
+    append_u32(payload, package.frame_limit.target_fps);
     return payload;
+}
+
+bool is_supported_version(std::uint32_t version) {
+    return version == 1 || version == 2;
+}
+
+FrameLimitMode frame_limit_mode_from_u32(std::uint32_t value) {
+    switch (value) {
+        case static_cast<std::uint32_t>(FrameLimitMode::Fixed):
+            return FrameLimitMode::Fixed;
+        case static_cast<std::uint32_t>(FrameLimitMode::Unlocked):
+            return FrameLimitMode::Unlocked;
+        default:
+            return FrameLimitMode::Display;
+    }
 }
 
 }  // namespace
@@ -121,7 +138,7 @@ PackageReadResult read_package_from_executable(const std::filesystem::path& exec
 
     const auto version = read_u32(bytes, cursor);
     cursor += 4;
-    if (version != kPackageVersion) {
+    if (!is_supported_version(version)) {
         return {false, {}, "unsupported shader package version"};
     }
 
@@ -135,6 +152,19 @@ PackageReadResult read_package_from_executable(const std::filesystem::path& exec
     package.shader_source.assign(
         reinterpret_cast<const char*>(bytes.data() + cursor),
         static_cast<std::size_t>(shader_size));
+    cursor += static_cast<std::size_t>(shader_size);
+
+    if (version >= 2) {
+        if (cursor + 8 > footer_offset) {
+            return {false, {}, "shader package frame limit metadata is truncated"};
+        }
+        package.frame_limit.mode = frame_limit_mode_from_u32(read_u32(bytes, cursor));
+        cursor += 4;
+        package.frame_limit.target_fps = read_u32(bytes, cursor);
+        if (package.frame_limit.mode != FrameLimitMode::Fixed) {
+            package.frame_limit.target_fps = 0;
+        }
+    }
     return {true, std::move(package), {}};
 }
 
