@@ -1,0 +1,581 @@
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "stscr/package/Package.h"
+#include "stscr/shader/ShadertoyTranslator.h"
+
+#include <windows.h>
+#include <windowsx.h>
+#include <GL/gl.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+using GLchar = char;
+using GlCreateShader = GLuint(APIENTRY*)(GLenum);
+using GlShaderSource = void(APIENTRY*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
+using GlCompileShader = void(APIENTRY*)(GLuint);
+using GlGetShaderiv = void(APIENTRY*)(GLuint, GLenum, GLint*);
+using GlGetShaderInfoLog = void(APIENTRY*)(GLuint, GLsizei, GLsizei*, GLchar*);
+using GlCreateProgram = GLuint(APIENTRY*)();
+using GlAttachShader = void(APIENTRY*)(GLuint, GLuint);
+using GlLinkProgram = void(APIENTRY*)(GLuint);
+using GlGetProgramiv = void(APIENTRY*)(GLuint, GLenum, GLint*);
+using GlGetProgramInfoLog = void(APIENTRY*)(GLuint, GLsizei, GLsizei*, GLchar*);
+using GlUseProgram = void(APIENTRY*)(GLuint);
+using GlDeleteShader = void(APIENTRY*)(GLuint);
+using GlDeleteProgram = void(APIENTRY*)(GLuint);
+using GlGetUniformLocation = GLint(APIENTRY*)(GLuint, const GLchar*);
+using GlUniform1f = void(APIENTRY*)(GLint, GLfloat);
+using GlUniform1fv = void(APIENTRY*)(GLint, GLsizei, const GLfloat*);
+using GlUniform1i = void(APIENTRY*)(GLint, GLint);
+using GlUniform3f = void(APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat);
+using GlUniform3fv = void(APIENTRY*)(GLint, GLsizei, const GLfloat*);
+using GlUniform4f = void(APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+using GlActiveTexture = void(APIENTRY*)(GLenum);
+
+constexpr GLenum kFragmentShader = 0x8B30;
+constexpr GLenum kCompileStatus = 0x8B81;
+constexpr GLenum kLinkStatus = 0x8B82;
+constexpr GLenum kInfoLogLength = 0x8B84;
+constexpr GLenum kTexture0 = 0x84C0;
+constexpr GLenum kClampToEdge = 0x812F;
+constexpr GLenum kTextureCubeMap = 0x8513;
+constexpr GLenum kTextureCubeMapPositiveX = 0x8515;
+constexpr float kSampleRate = 44100.0f;
+
+struct GlApi {
+    GlCreateShader create_shader = nullptr;
+    GlShaderSource shader_source = nullptr;
+    GlCompileShader compile_shader = nullptr;
+    GlGetShaderiv get_shader_iv = nullptr;
+    GlGetShaderInfoLog get_shader_info_log = nullptr;
+    GlCreateProgram create_program = nullptr;
+    GlAttachShader attach_shader = nullptr;
+    GlLinkProgram link_program = nullptr;
+    GlGetProgramiv get_program_iv = nullptr;
+    GlGetProgramInfoLog get_program_info_log = nullptr;
+    GlUseProgram use_program = nullptr;
+    GlDeleteShader delete_shader = nullptr;
+    GlDeleteProgram delete_program = nullptr;
+    GlGetUniformLocation get_uniform_location = nullptr;
+    GlUniform1f uniform_1f = nullptr;
+    GlUniform1fv uniform_1fv = nullptr;
+    GlUniform1i uniform_1i = nullptr;
+    GlUniform3f uniform_3f = nullptr;
+    GlUniform3fv uniform_3fv = nullptr;
+    GlUniform4f uniform_4f = nullptr;
+    GlActiveTexture active_texture = nullptr;
+};
+
+struct GlProgram {
+    GLuint id = 0;
+    GLint resolution_location = -1;
+    GLint time_location = -1;
+    GLint time_delta_location = -1;
+    GLint frame_location = -1;
+    GLint mouse_location = -1;
+    GLint date_location = -1;
+    GLint sample_rate_location = -1;
+    GLint channel_time_location = -1;
+    GLint channel_resolution_location = -1;
+    GLint channel_2d_locations[4] = {-1, -1, -1, -1};
+    GLint channel_cube_locations[4] = {-1, -1, -1, -1};
+};
+
+struct AppState {
+    HWND window = nullptr;
+    HDC device_context = nullptr;
+    HGLRC gl_context = nullptr;
+    GlApi gl;
+    GlProgram program;
+    GLuint fallback_2d_texture = 0;
+    GLuint fallback_cube_texture = 0;
+    std::chrono::steady_clock::time_point start_time;
+    std::chrono::steady_clock::time_point previous_frame_time;
+    float mouse_x = 0.0f;
+    float mouse_y = 0.0f;
+    float mouse_click_x = 0.0f;
+    float mouse_click_y = 0.0f;
+    bool mouse_down = false;
+    int frame = 0;
+    bool running = true;
+};
+
+AppState g_app;
+
+template <typename T>
+bool load_gl_function(T& target, const char* name) {
+    const PROC proc = wglGetProcAddress(name);
+    if (proc == nullptr || proc == reinterpret_cast<PROC>(1) || proc == reinterpret_cast<PROC>(2) ||
+        proc == reinterpret_cast<PROC>(3) || proc == reinterpret_cast<PROC>(-1)) {
+        target = nullptr;
+        return false;
+    }
+
+    static_assert(sizeof(target) == sizeof(proc), "OpenGL function pointer size mismatch");
+    std::memcpy(&target, &proc, sizeof(target));
+    return true;
+}
+
+bool load_gl_api(GlApi& gl, std::string& error) {
+    if (!load_gl_function(gl.create_shader, "glCreateShader") ||
+        !load_gl_function(gl.shader_source, "glShaderSource") ||
+        !load_gl_function(gl.compile_shader, "glCompileShader") ||
+        !load_gl_function(gl.get_shader_iv, "glGetShaderiv") ||
+        !load_gl_function(gl.get_shader_info_log, "glGetShaderInfoLog") ||
+        !load_gl_function(gl.create_program, "glCreateProgram") ||
+        !load_gl_function(gl.attach_shader, "glAttachShader") ||
+        !load_gl_function(gl.link_program, "glLinkProgram") ||
+        !load_gl_function(gl.get_program_iv, "glGetProgramiv") ||
+        !load_gl_function(gl.get_program_info_log, "glGetProgramInfoLog") ||
+        !load_gl_function(gl.use_program, "glUseProgram") ||
+        !load_gl_function(gl.delete_shader, "glDeleteShader") ||
+        !load_gl_function(gl.delete_program, "glDeleteProgram") ||
+        !load_gl_function(gl.get_uniform_location, "glGetUniformLocation") ||
+        !load_gl_function(gl.uniform_1f, "glUniform1f") ||
+        !load_gl_function(gl.uniform_1fv, "glUniform1fv") ||
+        !load_gl_function(gl.uniform_1i, "glUniform1i") ||
+        !load_gl_function(gl.uniform_3f, "glUniform3f") ||
+        !load_gl_function(gl.uniform_3fv, "glUniform3fv") ||
+        !load_gl_function(gl.uniform_4f, "glUniform4f") ||
+        !load_gl_function(gl.active_texture, "glActiveTexture")) {
+        error = "failed to load required OpenGL functions";
+        return false;
+    }
+    return true;
+}
+
+std::string get_shader_log(const GlApi& gl, GLuint shader) {
+    GLint length = 0;
+    gl.get_shader_iv(shader, kInfoLogLength, &length);
+    std::string log(static_cast<std::size_t>(std::max(length, 1)), '\0');
+    GLsizei written = 0;
+    gl.get_shader_info_log(shader, length, &written, log.data());
+    log.resize(static_cast<std::size_t>(written));
+    return log;
+}
+
+std::string get_program_log(const GlApi& gl, GLuint program) {
+    GLint length = 0;
+    gl.get_program_iv(program, kInfoLogLength, &length);
+    std::string log(static_cast<std::size_t>(std::max(length, 1)), '\0');
+    GLsizei written = 0;
+    gl.get_program_info_log(program, length, &written, log.data());
+    log.resize(static_cast<std::size_t>(written));
+    return log;
+}
+
+bool compile_shader(const GlApi& gl, GLenum type, const std::string& source, GLuint& shader, std::string& error) {
+    shader = gl.create_shader(type);
+    const GLchar* source_ptr = source.c_str();
+    gl.shader_source(shader, 1, &source_ptr, nullptr);
+    gl.compile_shader(shader);
+
+    GLint status = 0;
+    gl.get_shader_iv(shader, kCompileStatus, &status);
+    if (status == GL_TRUE) {
+        return true;
+    }
+
+    error = get_shader_log(gl, shader);
+    gl.delete_shader(shader);
+    shader = 0;
+    return false;
+}
+
+bool create_program(const GlApi& gl, const std::string& fragment_source, GlProgram& program, std::string& error) {
+    GLuint fragment_shader = 0;
+    if (!compile_shader(gl, kFragmentShader, fragment_source, fragment_shader, error)) {
+        error = "fragment shader compilation failed: " + error;
+        return false;
+    }
+
+    program.id = gl.create_program();
+    gl.attach_shader(program.id, fragment_shader);
+    gl.link_program(program.id);
+    gl.delete_shader(fragment_shader);
+
+    GLint status = 0;
+    gl.get_program_iv(program.id, kLinkStatus, &status);
+    if (status != GL_TRUE) {
+        error = "program link failed: " + get_program_log(gl, program.id);
+        gl.delete_program(program.id);
+        program.id = 0;
+        return false;
+    }
+
+    program.resolution_location = gl.get_uniform_location(program.id, "iResolution");
+    program.time_location = gl.get_uniform_location(program.id, "iTime");
+    program.time_delta_location = gl.get_uniform_location(program.id, "iTimeDelta");
+    program.frame_location = gl.get_uniform_location(program.id, "iFrame");
+    program.mouse_location = gl.get_uniform_location(program.id, "iMouse");
+    program.date_location = gl.get_uniform_location(program.id, "iDate");
+    program.sample_rate_location = gl.get_uniform_location(program.id, "iSampleRate");
+    program.channel_time_location = gl.get_uniform_location(program.id, "iChannelTime");
+    program.channel_resolution_location = gl.get_uniform_location(program.id, "iChannelResolution");
+    program.channel_2d_locations[0] = gl.get_uniform_location(program.id, "stscr_iChannel2D0");
+    program.channel_2d_locations[1] = gl.get_uniform_location(program.id, "stscr_iChannel2D1");
+    program.channel_2d_locations[2] = gl.get_uniform_location(program.id, "stscr_iChannel2D2");
+    program.channel_2d_locations[3] = gl.get_uniform_location(program.id, "stscr_iChannel2D3");
+    program.channel_cube_locations[0] = gl.get_uniform_location(program.id, "stscr_iChannelCube0");
+    program.channel_cube_locations[1] = gl.get_uniform_location(program.id, "stscr_iChannelCube1");
+    program.channel_cube_locations[2] = gl.get_uniform_location(program.id, "stscr_iChannelCube2");
+    program.channel_cube_locations[3] = gl.get_uniform_location(program.id, "stscr_iChannelCube3");
+    return true;
+}
+
+std::filesystem::path current_executable_path() {
+    std::vector<wchar_t> buffer(MAX_PATH);
+    while (true) {
+        const DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (size == 0) {
+            return {};
+        }
+        if (size < buffer.size()) {
+            return std::filesystem::path(std::wstring(buffer.data(), size));
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+}
+
+std::string load_embedded_or_default_shader() {
+    const auto package = stscr::package::read_package_from_executable(current_executable_path());
+    if (package.ok) {
+        return package.package.shader_source;
+    }
+
+    const auto translated = stscr::shader::translate_fragment_shader(stscr::package::default_shader_source());
+    if (translated.ok) {
+        return translated.glsl_source;
+    }
+    return {};
+}
+
+void show_error(const std::string& message) {
+    MessageBoxA(nullptr, message.c_str(), "shadertoy-to-scr", MB_OK | MB_ICONERROR);
+}
+
+bool create_gl_context(HWND window, HDC& device_context, HGLRC& gl_context, std::string& error) {
+    device_context = GetDC(window);
+    if (device_context == nullptr) {
+        error = "failed to acquire window device context";
+        return false;
+    }
+
+    PIXELFORMATDESCRIPTOR descriptor{};
+    descriptor.nSize = sizeof(descriptor);
+    descriptor.nVersion = 1;
+    descriptor.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    descriptor.iPixelType = PFD_TYPE_RGBA;
+    descriptor.cColorBits = 32;
+    descriptor.cDepthBits = 0;
+    descriptor.iLayerType = PFD_MAIN_PLANE;
+
+    const int pixel_format = ChoosePixelFormat(device_context, &descriptor);
+    if (pixel_format == 0 || SetPixelFormat(device_context, pixel_format, &descriptor) == FALSE) {
+        error = "failed to configure an OpenGL pixel format";
+        return false;
+    }
+
+    gl_context = wglCreateContext(device_context);
+    if (gl_context == nullptr || wglMakeCurrent(device_context, gl_context) == FALSE) {
+        error = "failed to create OpenGL context";
+        return false;
+    }
+
+    return true;
+}
+
+GLuint create_fallback_texture() {
+    GLuint texture = 0;
+    const unsigned char pixel[4] = {0, 0, 0, 255};
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    return texture;
+}
+
+GLuint create_fallback_cube_texture() {
+    GLuint texture = 0;
+    const unsigned char pixel[4] = {0, 0, 0, 255};
+    glGenTextures(1, &texture);
+    glBindTexture(kTextureCubeMap, texture);
+    glTexParameteri(kTextureCubeMap, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(kTextureCubeMap, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(kTextureCubeMap, GL_TEXTURE_WRAP_S, kClampToEdge);
+    glTexParameteri(kTextureCubeMap, GL_TEXTURE_WRAP_T, kClampToEdge);
+    for (int face = 0; face < 6; ++face) {
+        glTexImage2D(
+            static_cast<GLenum>(kTextureCubeMapPositiveX + face),
+            0,
+            GL_RGBA,
+            1,
+            1,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            pixel);
+    }
+    return texture;
+}
+
+void bind_channel_textures(const AppState& app) {
+    for (int channel = 0; channel < 4; ++channel) {
+        const int texture_2d_unit = channel;
+        const int texture_cube_unit = channel + 4;
+
+        app.gl.active_texture(static_cast<GLenum>(kTexture0 + texture_2d_unit));
+        glBindTexture(GL_TEXTURE_2D, app.fallback_2d_texture);
+        app.gl.uniform_1i(app.program.channel_2d_locations[channel], texture_2d_unit);
+
+        app.gl.active_texture(static_cast<GLenum>(kTexture0 + texture_cube_unit));
+        glBindTexture(kTextureCubeMap, app.fallback_cube_texture);
+        app.gl.uniform_1i(app.program.channel_cube_locations[channel], texture_cube_unit);
+    }
+}
+
+std::tm local_time() {
+    std::tm output{};
+    const std::time_t now = std::time(nullptr);
+#if defined(_WIN32)
+    localtime_s(&output, &now);
+#else
+    localtime_r(&now, &output);
+#endif
+    return output;
+}
+
+void update_shadertoy_uniforms(AppState& app, int width, int height) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = std::chrono::duration<float>(now - app.start_time).count();
+    const auto delta = std::chrono::duration<float>(now - app.previous_frame_time).count();
+    app.previous_frame_time = now;
+
+    const auto time_info = local_time();
+    const float seconds =
+        static_cast<float>(time_info.tm_hour * 3600 + time_info.tm_min * 60 + time_info.tm_sec);
+
+    const GLfloat channel_times[4] = {elapsed, elapsed, elapsed, elapsed};
+    const GLfloat channel_resolutions[12] = {
+        1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f,
+    };
+    const auto flip_y = [height](float y) {
+        return static_cast<float>(height) - y;
+    };
+    const auto flip_signed_y = [flip_y](float y) {
+        const float sign = y < 0.0f ? -1.0f : 1.0f;
+        return sign * flip_y(std::abs(y));
+    };
+
+    app.gl.uniform_3f(app.program.resolution_location, static_cast<float>(width), static_cast<float>(height), 1.0f);
+    app.gl.uniform_1f(app.program.time_location, elapsed);
+    app.gl.uniform_1f(app.program.time_delta_location, delta);
+    app.gl.uniform_1i(app.program.frame_location, app.frame++);
+    app.gl.uniform_4f(app.program.mouse_location,
+                      app.mouse_x,
+                      flip_y(app.mouse_y),
+                      app.mouse_click_x,
+                      flip_signed_y(app.mouse_click_y));
+    app.gl.uniform_4f(app.program.date_location,
+                      static_cast<float>(time_info.tm_year + 1900),
+                      static_cast<float>(time_info.tm_mon + 1),
+                      static_cast<float>(time_info.tm_mday),
+                      seconds);
+    app.gl.uniform_1f(app.program.sample_rate_location, kSampleRate);
+    app.gl.uniform_1fv(app.program.channel_time_location, 4, channel_times);
+    app.gl.uniform_3fv(app.program.channel_resolution_location, 4, channel_resolutions);
+    bind_channel_textures(app);
+}
+
+void render_frame(AppState& app) {
+    RECT rect{};
+    GetClientRect(app.window, &rect);
+    const auto width = static_cast<GLsizei>(rect.right - rect.left);
+    const auto height = static_cast<GLsizei>(rect.bottom - rect.top);
+
+    glViewport(0, 0, width, height);
+    app.gl.use_program(app.program.id);
+    update_shadertoy_uniforms(app, width, height);
+    glBegin(GL_TRIANGLE_STRIP);
+    glVertex2f(-1.0f, -1.0f);
+    glVertex2f(1.0f, -1.0f);
+    glVertex2f(-1.0f, 1.0f);
+    glVertex2f(1.0f, 1.0f);
+    glEnd();
+    SwapBuffers(app.device_context);
+}
+
+LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w_param, LPARAM l_param) {
+    switch (message) {
+        case WM_KEYDOWN:
+            g_app.running = false;
+            DestroyWindow(window);
+            return 0;
+        case WM_LBUTTONDOWN:
+            SetCapture(window);
+            g_app.mouse_down = true;
+            g_app.mouse_x = static_cast<float>(GET_X_LPARAM(l_param));
+            g_app.mouse_y = static_cast<float>(GET_Y_LPARAM(l_param));
+            g_app.mouse_click_x = g_app.mouse_x;
+            g_app.mouse_click_y = g_app.mouse_y;
+            return 0;
+        case WM_MOUSEMOVE:
+            g_app.mouse_x = static_cast<float>(GET_X_LPARAM(l_param));
+            g_app.mouse_y = static_cast<float>(GET_Y_LPARAM(l_param));
+            return 0;
+        case WM_LBUTTONUP:
+            ReleaseCapture();
+            g_app.mouse_down = false;
+            g_app.mouse_x = static_cast<float>(GET_X_LPARAM(l_param));
+            g_app.mouse_y = static_cast<float>(GET_Y_LPARAM(l_param));
+            g_app.mouse_click_x = -std::abs(g_app.mouse_click_x);
+            g_app.mouse_click_y = -std::abs(g_app.mouse_click_y);
+            return 0;
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_CLOSE:
+            g_app.running = false;
+            DestroyWindow(window);
+            return 0;
+        case WM_DESTROY:
+            g_app.running = false;
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(window, message, w_param, l_param);
+    }
+}
+
+bool create_saver_window(HINSTANCE instance, HWND& window, std::string& error) {
+    const wchar_t* class_name = L"stscr_screensaver_window";
+    WNDCLASSW window_class{};
+    window_class.lpfnWndProc = window_proc;
+    window_class.hInstance = instance;
+    window_class.lpszClassName = class_name;
+    window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
+
+    if (RegisterClassW(&window_class) == 0) {
+        error = "failed to register screensaver window class";
+        return false;
+    }
+
+    const int width = GetSystemMetrics(SM_CXSCREEN);
+    const int height = GetSystemMetrics(SM_CYSCREEN);
+    window = CreateWindowExW(
+        WS_EX_TOPMOST,
+        class_name,
+        L"shadertoy-to-scr",
+        WS_POPUP | WS_VISIBLE,
+        0,
+        0,
+        width,
+        height,
+        nullptr,
+        nullptr,
+        instance,
+        nullptr);
+
+    if (window == nullptr) {
+        error = "failed to create screensaver window";
+        return false;
+    }
+
+    ShowCursor(FALSE);
+    return true;
+}
+
+bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
+    if (!create_saver_window(instance, app.window, error)) {
+        return false;
+    }
+    if (!create_gl_context(app.window, app.device_context, app.gl_context, error)) {
+        return false;
+    }
+    if (!load_gl_api(app.gl, error)) {
+        return false;
+    }
+    if (!create_program(app.gl, load_embedded_or_default_shader(), app.program, error)) {
+        return false;
+    }
+    app.fallback_2d_texture = create_fallback_texture();
+    app.fallback_cube_texture = create_fallback_cube_texture();
+
+    app.start_time = std::chrono::steady_clock::now();
+    app.previous_frame_time = app.start_time;
+    return true;
+}
+
+void cleanup(AppState& app) {
+    if (app.program.id != 0 && app.gl.delete_program != nullptr) {
+        app.gl.delete_program(app.program.id);
+        app.program.id = 0;
+    }
+    if (app.fallback_2d_texture != 0) {
+        glDeleteTextures(1, &app.fallback_2d_texture);
+        app.fallback_2d_texture = 0;
+    }
+    if (app.fallback_cube_texture != 0) {
+        glDeleteTextures(1, &app.fallback_cube_texture);
+        app.fallback_cube_texture = 0;
+    }
+    if (app.gl_context != nullptr) {
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(app.gl_context);
+        app.gl_context = nullptr;
+    }
+    if (app.window != nullptr && app.device_context != nullptr) {
+        ReleaseDC(app.window, app.device_context);
+        app.device_context = nullptr;
+    }
+    ShowCursor(TRUE);
+}
+
+bool is_config_request(LPWSTR command_line) {
+    std::wstring args = command_line == nullptr ? L"" : command_line;
+    return args.find(L"/c") != std::wstring::npos || args.find(L"-c") != std::wstring::npos;
+}
+
+}  // namespace
+
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
+    if (is_config_request(GetCommandLineW())) {
+        MessageBoxA(nullptr, "This screensaver does not have configurable options yet.", "shadertoy-to-scr", MB_OK);
+        return 0;
+    }
+
+    std::string error;
+    if (!initialize(instance, g_app, error)) {
+        show_error(error);
+        cleanup(g_app);
+        return 1;
+    }
+
+    MSG message{};
+    while (g_app.running) {
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != FALSE) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        render_frame(g_app);
+    }
+
+    cleanup(g_app);
+    return 0;
+}

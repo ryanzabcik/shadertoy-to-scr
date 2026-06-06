@@ -1,0 +1,10 @@
+build/
+out/
+*.scr
+*.user
+*.suo
+*.vcxproj*
+*.sln
+*.o
+*.obj
+*.exe

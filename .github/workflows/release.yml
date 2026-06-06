@@ -1,0 +1,67 @@
+name: nightly release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  attestations: write
+  contents: write
+  id-token: write
+  artifact-metadata: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package example screensaver
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $bin = if (Test-Path .\build\Release\stscr_packager.exe) { ".\build\Release" } else { ".\build" }
+          & "$bin\stscr_packager.exe" `
+            --shader .\examples\minimal.frag `
+            --runtime "$bin\stscr_runtime.exe" `
+            --output .\dist\minimal.scr
+          Copy-Item "$bin\stscr_packager.exe" .\dist\
+          Copy-Item "$bin\stscr_runtime.exe" .\dist\
+          Copy-Item "$bin\stscr_runtime.scr" .\dist\
+          Compress-Archive -Path .\dist\* -DestinationPath .\shadertoy-to-scr-nightly.zip -Force
+
+      - name: Attest release archive
+        uses: actions/attest@v4
+        with:
+          subject-path: shadertoy-to-scr-nightly.zip
+
+      - name: Replace nightly release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view nightly *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release delete nightly --yes --cleanup-tag
+          }
+
+          gh release create nightly `
+            .\shadertoy-to-scr-nightly.zip `
+            --target $env:GITHUB_SHA `
+            --title "Nightly" `
+            --notes "Automated nightly build from $env:GITHUB_SHA." `
+            --prerelease `
+            --latest=false
