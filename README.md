@@ -4,7 +4,7 @@
 [![CMake](https://img.shields.io/badge/CMake-3.24%2B-064F8C?logo=cmake\&logoColor=white)](https://cmake.org/)
 [![release downloads](https://img.shields.io/github/downloads/Z1xus/shadertoy-to-scr/total?label=release%20downloads)](https://github.com/Z1xus/shadertoy-to-scr/releases)
 
-Turn a Shadertoy-style fragment shader into a Windows screensaver (`.scr`).
+Turn a [Shadertoy](https://www.shadertoy.com/)-style fragment shader into a Windows screensaver (`.scr`).
 
 ## Download
 
