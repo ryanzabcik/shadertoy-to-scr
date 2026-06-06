@@ -2,7 +2,6 @@
 
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus\&logoColor=white)](https://en.cppreference.com/w/cpp/20)
 [![CMake](https://img.shields.io/badge/CMake-3.24%2B-064F8C?logo=cmake\&logoColor=white)](https://cmake.org/)
-[![release downloads](https://img.shields.io/github/downloads/Z1xus/shadertoy-to-scr/total?label=release%20downloads)](https://github.com/Z1xus/shadertoy-to-scr/releases)
 
 Turn a [Shadertoy](https://www.shadertoy.com/)-style fragment shader into a Windows screensaver (`.scr`).
 
