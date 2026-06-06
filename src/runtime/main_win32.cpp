@@ -106,6 +106,7 @@ struct AppState {
     std::chrono::steady_clock::time_point previous_frame_time;
     std::chrono::steady_clock::time_point next_frame_time;
     stscr::package::FrameLimit frame_limit;
+    std::uint32_t sleep_limit_fps = 0;
     float mouse_x = 0.0f;
     float mouse_y = 0.0f;
     float mouse_click_x = 0.0f;
@@ -358,13 +359,35 @@ void bind_channel_textures(const AppState& app) {
     }
 }
 
-void apply_frame_limit(const GlApi& gl, stscr::package::FrameLimit frame_limit) {
-    if (gl.swap_interval == nullptr) {
+std::uint32_t display_refresh_rate(HDC device_context) {
+    const int refresh = GetDeviceCaps(device_context, VREFRESH);
+    if (refresh > 1 && refresh <= 1000) {
+        return static_cast<std::uint32_t>(refresh);
+    }
+    return 60;
+}
+
+bool set_swap_interval(const GlApi& gl, int interval) {
+    return gl.swap_interval != nullptr && gl.swap_interval(interval) == TRUE;
+}
+
+void apply_frame_limit(AppState& app) {
+    app.sleep_limit_fps = 0;
+
+    if (app.frame_limit.mode == stscr::package::FrameLimitMode::Unlocked) {
+        set_swap_interval(app.gl, 0);
         return;
     }
 
-    const int interval = frame_limit.mode == stscr::package::FrameLimitMode::Display ? 1 : 0;
-    gl.swap_interval(interval);
+    if (app.frame_limit.mode == stscr::package::FrameLimitMode::Fixed) {
+        set_swap_interval(app.gl, 0);
+        app.sleep_limit_fps = app.frame_limit.target_fps;
+        return;
+    }
+
+    if (!set_swap_interval(app.gl, 1)) {
+        app.sleep_limit_fps = display_refresh_rate(app.device_context);
+    }
 }
 
 std::tm local_time() {
@@ -440,8 +463,8 @@ void render_frame(AppState& app) {
     glEnd();
     SwapBuffers(app.device_context);
 
-    if (app.frame_limit.mode == stscr::package::FrameLimitMode::Fixed && app.frame_limit.target_fps != 0) {
-        const auto frame_duration = std::chrono::duration<double>(1.0 / app.frame_limit.target_fps);
+    if (app.sleep_limit_fps != 0) {
+        const auto frame_duration = std::chrono::duration<double>(1.0 / app.sleep_limit_fps);
         app.next_frame_time += std::chrono::duration_cast<std::chrono::steady_clock::duration>(frame_duration);
         const auto now = std::chrono::steady_clock::now();
         if (app.next_frame_time > now) {
@@ -544,7 +567,7 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
     }
     auto package = load_embedded_or_default_package();
     app.frame_limit = package.frame_limit;
-    apply_frame_limit(app.gl, app.frame_limit);
+    apply_frame_limit(app);
     if (!create_program(app.gl, package.shader_source, app.program, error)) {
         return false;
     }
