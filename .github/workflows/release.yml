@@ -63,5 +63,4 @@ jobs:
             --target $env:GITHUB_SHA `
             --title "Nightly" `
             --notes "Automated nightly build from $env:GITHUB_SHA." `
-            --prerelease `
-            --latest=false
+            --latest
