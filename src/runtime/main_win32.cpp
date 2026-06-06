@@ -107,6 +107,11 @@ struct AppState {
     std::chrono::steady_clock::time_point next_frame_time;
     stscr::package::FrameLimit frame_limit;
     std::uint32_t sleep_limit_fps = 0;
+    GLsizei viewport_width = 1;
+    GLsizei viewport_height = 1;
+    bool viewport_dirty = true;
+    std::time_t cached_date_time = 0;
+    GLfloat cached_date[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float mouse_x = 0.0f;
     float mouse_y = 0.0f;
     float mouse_click_x = 0.0f;
@@ -130,6 +135,42 @@ bool load_gl_function(T& target, const char* name) {
     static_assert(sizeof(target) == sizeof(proc), "OpenGL function pointer size mismatch");
     std::memcpy(&target, &proc, sizeof(target));
     return true;
+}
+
+void set_uniform_1f(const GlApi& gl, GLint location, GLfloat value) {
+    if (location >= 0) {
+        gl.uniform_1f(location, value);
+    }
+}
+
+void set_uniform_1i(const GlApi& gl, GLint location, GLint value) {
+    if (location >= 0) {
+        gl.uniform_1i(location, value);
+    }
+}
+
+void set_uniform_1fv(const GlApi& gl, GLint location, GLsizei count, const GLfloat* values) {
+    if (location >= 0) {
+        gl.uniform_1fv(location, count, values);
+    }
+}
+
+void set_uniform_3f(const GlApi& gl, GLint location, GLfloat x, GLfloat y, GLfloat z) {
+    if (location >= 0) {
+        gl.uniform_3f(location, x, y, z);
+    }
+}
+
+void set_uniform_3fv(const GlApi& gl, GLint location, GLsizei count, const GLfloat* values) {
+    if (location >= 0) {
+        gl.uniform_3fv(location, count, values);
+    }
+}
+
+void set_uniform_4f(const GlApi& gl, GLint location, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    if (location >= 0) {
+        gl.uniform_4f(location, x, y, z, w);
+    }
 }
 
 template <typename T>
@@ -351,12 +392,26 @@ void bind_channel_textures(const AppState& app) {
 
         app.gl.active_texture(static_cast<GLenum>(kTexture0 + texture_2d_unit));
         glBindTexture(GL_TEXTURE_2D, app.fallback_2d_texture);
-        app.gl.uniform_1i(app.program.channel_2d_locations[channel], texture_2d_unit);
+        set_uniform_1i(app.gl, app.program.channel_2d_locations[channel], texture_2d_unit);
 
         app.gl.active_texture(static_cast<GLenum>(kTexture0 + texture_cube_unit));
         glBindTexture(kTextureCubeMap, app.fallback_cube_texture);
-        app.gl.uniform_1i(app.program.channel_cube_locations[channel], texture_cube_unit);
+        set_uniform_1i(app.gl, app.program.channel_cube_locations[channel], texture_cube_unit);
     }
+}
+
+void initialize_static_uniforms(const AppState& app) {
+    const GLfloat channel_resolutions[12] = {
+        1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f,
+    };
+
+    app.gl.use_program(app.program.id);
+    set_uniform_1f(app.gl, app.program.sample_rate_location, kSampleRate);
+    set_uniform_3fv(app.gl, app.program.channel_resolution_location, 4, channel_resolutions);
+    bind_channel_textures(app);
 }
 
 std::uint32_t display_refresh_rate(HDC device_context) {
@@ -401,60 +456,74 @@ std::tm local_time() {
     return output;
 }
 
-void update_shadertoy_uniforms(AppState& app, int width, int height) {
+void update_cached_date(AppState& app) {
+    const std::time_t now = std::time(nullptr);
+    if (now == app.cached_date_time) {
+        return;
+    }
+
+    app.cached_date_time = now;
+    const auto time_info = local_time();
+    app.cached_date[0] = static_cast<float>(time_info.tm_year + 1900);
+    app.cached_date[1] = static_cast<float>(time_info.tm_mon + 1);
+    app.cached_date[2] = static_cast<float>(time_info.tm_mday);
+    app.cached_date[3] = static_cast<float>(time_info.tm_hour * 3600 + time_info.tm_min * 60 + time_info.tm_sec);
+}
+
+void update_shadertoy_uniforms(AppState& app) {
     const auto now = std::chrono::steady_clock::now();
     const auto elapsed = std::chrono::duration<float>(now - app.start_time).count();
     const auto delta = std::chrono::duration<float>(now - app.previous_frame_time).count();
     app.previous_frame_time = now;
-
-    const auto time_info = local_time();
-    const float seconds =
-        static_cast<float>(time_info.tm_hour * 3600 + time_info.tm_min * 60 + time_info.tm_sec);
+    update_cached_date(app);
 
     const GLfloat channel_times[4] = {elapsed, elapsed, elapsed, elapsed};
-    const GLfloat channel_resolutions[12] = {
-        1.0f, 1.0f, 1.0f,
-        1.0f, 1.0f, 1.0f,
-        1.0f, 1.0f, 1.0f,
-        1.0f, 1.0f, 1.0f,
-    };
-    const auto flip_y = [height](float y) {
-        return static_cast<float>(height) - y;
+    const auto flip_y = [&app](float y) {
+        return static_cast<float>(app.viewport_height) - y;
     };
     const auto flip_signed_y = [flip_y](float y) {
         const float sign = y < 0.0f ? -1.0f : 1.0f;
         return sign * flip_y(std::abs(y));
     };
 
-    app.gl.uniform_3f(app.program.resolution_location, static_cast<float>(width), static_cast<float>(height), 1.0f);
-    app.gl.uniform_1f(app.program.time_location, elapsed);
-    app.gl.uniform_1f(app.program.time_delta_location, delta);
-    app.gl.uniform_1i(app.program.frame_location, app.frame++);
-    app.gl.uniform_4f(app.program.mouse_location,
-                      app.mouse_x,
-                      flip_y(app.mouse_y),
-                      app.mouse_click_x,
-                      flip_signed_y(app.mouse_click_y));
-    app.gl.uniform_4f(app.program.date_location,
-                      static_cast<float>(time_info.tm_year + 1900),
-                      static_cast<float>(time_info.tm_mon + 1),
-                      static_cast<float>(time_info.tm_mday),
-                      seconds);
-    app.gl.uniform_1f(app.program.sample_rate_location, kSampleRate);
-    app.gl.uniform_1fv(app.program.channel_time_location, 4, channel_times);
-    app.gl.uniform_3fv(app.program.channel_resolution_location, 4, channel_resolutions);
-    bind_channel_textures(app);
+    set_uniform_3f(app.gl,
+                   app.program.resolution_location,
+                   static_cast<float>(app.viewport_width),
+                   static_cast<float>(app.viewport_height),
+                   1.0f);
+    set_uniform_1f(app.gl, app.program.time_location, elapsed);
+    set_uniform_1f(app.gl, app.program.time_delta_location, delta);
+    set_uniform_1i(app.gl, app.program.frame_location, app.frame++);
+    set_uniform_4f(app.gl,
+                   app.program.mouse_location,
+                   app.mouse_x,
+                   flip_y(app.mouse_y),
+                   app.mouse_click_x,
+                   flip_signed_y(app.mouse_click_y));
+    set_uniform_4f(app.gl,
+                   app.program.date_location,
+                   app.cached_date[0],
+                   app.cached_date[1],
+                   app.cached_date[2],
+                   app.cached_date[3]);
+    set_uniform_1fv(app.gl, app.program.channel_time_location, 4, channel_times);
+}
+
+void update_viewport_from_window(AppState& app) {
+    RECT rect{};
+    GetClientRect(app.window, &rect);
+    app.viewport_width = std::max<GLsizei>(1, static_cast<GLsizei>(rect.right - rect.left));
+    app.viewport_height = std::max<GLsizei>(1, static_cast<GLsizei>(rect.bottom - rect.top));
+    app.viewport_dirty = true;
 }
 
 void render_frame(AppState& app) {
-    RECT rect{};
-    GetClientRect(app.window, &rect);
-    const auto width = static_cast<GLsizei>(rect.right - rect.left);
-    const auto height = static_cast<GLsizei>(rect.bottom - rect.top);
-
-    glViewport(0, 0, width, height);
+    if (app.viewport_dirty) {
+        glViewport(0, 0, app.viewport_width, app.viewport_height);
+        app.viewport_dirty = false;
+    }
     app.gl.use_program(app.program.id);
-    update_shadertoy_uniforms(app, width, height);
+    update_shadertoy_uniforms(app);
     glBegin(GL_TRIANGLE_STRIP);
     glVertex2f(-1.0f, -1.0f);
     glVertex2f(1.0f, -1.0f);
@@ -493,6 +562,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w_param, LPARAM l
         case WM_MOUSEMOVE:
             g_app.mouse_x = static_cast<float>(GET_X_LPARAM(l_param));
             g_app.mouse_y = static_cast<float>(GET_Y_LPARAM(l_param));
+            return 0;
+        case WM_SIZE:
+            g_app.viewport_width = std::max<GLsizei>(1, static_cast<GLsizei>(LOWORD(l_param)));
+            g_app.viewport_height = std::max<GLsizei>(1, static_cast<GLsizei>(HIWORD(l_param)));
+            g_app.viewport_dirty = true;
             return 0;
         case WM_LBUTTONUP:
             ReleaseCapture();
@@ -573,6 +647,8 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
     }
     app.fallback_2d_texture = create_fallback_texture();
     app.fallback_cube_texture = create_fallback_cube_texture();
+    initialize_static_uniforms(app);
+    update_viewport_from_window(app);
 
     app.start_time = std::chrono::steady_clock::now();
     app.previous_frame_time = app.start_time;
