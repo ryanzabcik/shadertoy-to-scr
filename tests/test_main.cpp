@@ -139,6 +139,82 @@ void test_common_vector_truncations_are_made_explicit() {
            "translator normalizes vec3 assignment into vec2 variable");
 }
 
+void test_scoped_uvec3_and_single_line_function_do_not_corrupt_symbols() {
+    const std::string source =
+        "float tri(in float x){return clamp(abs(fract(x)-.5),0.01,0.49);}\n"
+        "vec2 tri2(in vec2 p){return vec2(tri(p.x)+tri(p.y),tri(p.y+tri(p.x)));}\n"
+        "float triNoise2d(in vec2 p)\n"
+        "{\n"
+        "    float rz = 0.;\n"
+        "    rz += tri(p.x+tri(p.y))*1.8;\n"
+        "    return rz;\n"
+        "}\n"
+        "vec4 aurora(vec3 ro, vec3 rd)\n"
+        "{\n"
+        "    vec2 p = ro.zx + rd.zx;\n"
+        "    return vec4(p, 0.0, 1.0);\n"
+        "}\n"
+        "vec3 nmzHash33(vec3 q)\n"
+        "{\n"
+        "    uvec3 p = uvec3(ivec3(q));\n"
+        "    p = p*uvec3(374761393U, 1103515245U, 668265263U) + p.zxy + p.yzx;\n"
+        "    p = p.yzx*(p.zxy^(p >> 3U));\n"
+        "    return vec3(p^(p >> 16U))*(1.0/vec3(0xffffffffU));\n"
+        "}\n"
+        "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        "    fragColor = aurora(vec3(fragCoord, 0.0), vec3(0.0, 0.0, 1.0)) + vec4(nmzHash33(vec3(triNoise2d(fragCoord))), 1.0);\n"
+        "}\n";
+
+    const auto translated = stscr::shader::translate_fragment_shader(source);
+    expect(translated.ok, "shader with scoped uvec3 and single-line functions translates");
+    expect(translated.glsl_source.find("p = p*uvec3(374761393U, 1103515245U, 668265263U) + p.zxy + p.yzx;") !=
+               std::string::npos,
+           "uvec3 reassignment is preserved verbatim without vec2 wrapping");
+    expect(translated.glsl_source.find("rz += tri(p.x+tri(p.y))*1.8;") != std::string::npos,
+           "single-line function definition does not corrupt tri return type");
+}
+
+void test_integer_truncation_compound_expressions_and_allman_blocks() {
+    const std::string source =
+        "vec3 source_vec3() { return vec3(1.0, 2.0, 3.0); }\n"
+        "vec2 allman_with_inner_block(vec2 q)\n"
+        "{\n"
+        "    if (q.x > 0.0) {\n"
+        "        float x = q.x;\n"
+        "        float y = q.y;\n"
+        "        vec2 a = vec2(x, y);\n"
+        "        y = a.y;\n"
+        "    }\n"
+        "    return source_vec3();\n"
+        "}\n"
+        "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n"
+        "    ivec3 iv = ivec3(1, 2, 3);\n"
+        "    uvec3 uv = uvec3(1U, 2U, 3U);\n"
+        "    ivec2 ia = iv;\n"
+        "    uvec2 ub = uv;\n"
+        "    vec3 c = vec3(fragCoord, 1.0);\n"
+        "    bool ok = c.x > 0.5;\n"
+        "    bool eq = c == vec4(fragCoord, 1.0, 1.0).xyz;\n"
+        "    float z = c.x * 2.0;\n"
+        "    fragColor = vec4(allman_with_inner_block(vec2(ia) + vec2(ub)), ok ? z : 0.0, eq ? 1.0 : 0.0);\n"
+        "}\n";
+
+    const auto translated = stscr::shader::translate_fragment_shader(source);
+    expect(translated.ok, "shader with integer truncations, compound expressions, and Allman blocks translates");
+    expect(translated.glsl_source.find("ivec2 ia = ivec2(iv);") != std::string::npos,
+           "translator wraps ivec3 truncation with ivec2");
+    expect(translated.glsl_source.find("uvec2 ub = uvec2(uv);") != std::string::npos,
+           "translator wraps uvec3 truncation with uvec2");
+    expect(translated.glsl_source.find("bool ok = c.x > 0.5;") != std::string::npos,
+           "translator preserves comparison expression");
+    expect(translated.glsl_source.find("bool eq = c == vec4(fragCoord, 1.0, 1.0).xyz;") != std::string::npos,
+           "translator preserves equality comparison with trailing swizzle");
+    expect(translated.glsl_source.find("float z = c.x * 2.0;") != std::string::npos,
+           "translator preserves arithmetic expression");
+    expect(translated.glsl_source.find("return vec2(source_vec3());") != std::string::npos,
+           "translator normalizes return after inner block in Allman-style function");
+}
+
 void test_package_round_trip() {
     const auto temp = std::filesystem::temp_directory_path() / "stscr_package_test_runtime.bin";
     const auto output = std::filesystem::temp_directory_path() / "stscr_package_test_output.scr";
@@ -173,6 +249,8 @@ int main() {
     test_forward_declarations_and_missing_common_helpers();
     test_struct_signatures_are_not_forward_declared_too_early();
     test_common_vector_truncations_are_made_explicit();
+    test_scoped_uvec3_and_single_line_function_do_not_corrupt_symbols();
+    test_integer_truncation_compound_expressions_and_allman_blocks();
     test_package_round_trip();
 
     if (failures != 0) {

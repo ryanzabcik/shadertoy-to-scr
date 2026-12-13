@@ -5,6 +5,7 @@
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace stscr::shader {
@@ -205,35 +206,65 @@ bool looks_like_control_statement(const std::string& name) {
     return name == "if" || name == "for" || name == "while" || name == "switch";
 }
 
+bool is_type_qualifier(const std::string& token) {
+    return token == "const" || token == "in" || token == "out" || token == "inout" || token == "uniform" ||
+           token == "highp" || token == "mediump" || token == "lowp" || token == "flat" || token == "smooth" ||
+           token == "noperspective" || token == "centroid";
+}
+
 bool is_builtin_type(const std::string& type) {
     static const std::vector<std::string> builtins = {
-        "void", "bool", "int", "float",
+        "void", "bool", "int", "uint", "float",
         "vec2", "vec3", "vec4",
         "ivec2", "ivec3", "ivec4",
+        "uvec2", "uvec3", "uvec4",
         "bvec2", "bvec3", "bvec4",
         "mat2", "mat3", "mat4",
+        "mat2x2", "mat2x3", "mat2x4",
+        "mat3x2", "mat3x3", "mat3x4",
+        "mat4x2", "mat4x3", "mat4x4",
         "sampler2D", "samplerCube",
+        "isampler2D", "usampler2D",
+        "isamplerCube", "usamplerCube",
     };
     return std::find(builtins.begin(), builtins.end(), type) != builtins.end();
 }
 
 int vector_width(const std::string& type) {
-    if (type == "float" || type == "int" || type == "bool") {
+    if (type == "float" || type == "int" || type == "uint" || type == "bool") {
         return 1;
     }
-    if (type.size() == 4 && (type[0] == 'v' || type[0] == 'i' || type[0] == 'b') && type[1] == 'e' &&
-        type[2] == 'c' && type[3] >= '2' && type[3] <= '4') {
+    if (type.size() == 4 && type[0] == 'v' && type[1] == 'e' && type[2] == 'c' && type[3] >= '2' && type[3] <= '4') {
         return type[3] - '0';
+    }
+    if (type.size() == 5 && (type[0] == 'i' || type[0] == 'u' || type[0] == 'b') && type[1] == 'v' &&
+        type[2] == 'e' && type[3] == 'c' && type[4] >= '2' && type[4] <= '4') {
+        return type[4] - '0';
     }
     return 0;
 }
 
-std::string vector_type_for_width(int width) {
-    if (width == 1) {
-        return "float";
+struct ExprType {
+    int width = 0;
+    char kind = '\0';
+};
+
+ExprType expr_type_from_glsl_type(const std::string& type) {
+    const int width = vector_width(type);
+    if (width == 0) {
+        return {};
     }
-    if (width >= 2 && width <= 4) {
-        return "vec" + std::to_string(width);
+    if (type == "float" || (type.size() == 4 && type[0] == 'v')) {
+        return {width, 'f'};
+    }
+    if (type == "int" || (type.size() == 5 && type[0] == 'i')) {
+        return {width, 'i'};
+    }
+    if (type == "uint" || (type.size() == 5 && type[0] == 'u')) {
+        return {width, 'u'};
+    }
+    if (type == "bool" || (type.size() == 5 && type[0] == 'b')) {
+        return {width, 'b'};
     }
     return {};
 }
@@ -266,7 +297,7 @@ std::string first_type_token(const std::string& parameter) {
     std::istringstream stream(parameter);
     std::string token;
     while (stream >> token) {
-        if (token == "const" || token == "in" || token == "out" || token == "inout" || token == "uniform") {
+        if (is_type_qualifier(token)) {
             continue;
         }
         return token;
@@ -362,57 +393,217 @@ std::vector<std::string> collect_function_prototypes(const std::string& source) 
 
 using SymbolTypes = std::unordered_map<std::string, std::string>;
 
-void collect_function_return_types(const std::string& source, SymbolTypes& symbols) {
-    for (const auto& prototype : collect_function_prototypes(source)) {
-        std::size_t position = 0;
-        const auto return_type = read_identifier(prototype, position);
-        const auto name = read_identifier(prototype, position);
-        if (is_builtin_type(return_type) && !name.empty()) {
-            symbols[name] = return_type;
+std::size_t skip_type_qualifiers(const std::string& source, std::size_t position, std::string& next_token) {
+    while (true) {
+        const auto saved = position;
+        const auto token = read_identifier(source, position);
+        if (!is_type_qualifier(token)) {
+            next_token = token;
+            return position;
+        }
+        if (position == saved) {
+            next_token.clear();
+            return position;
         }
     }
 }
 
-void collect_variable_types_from_line(const std::string& line, SymbolTypes& symbols) {
+void collect_function_return_types(const std::string& source, SymbolTypes& function_returns) {
+    for (const auto& prototype : collect_function_prototypes(source)) {
+        std::size_t position = 0;
+        std::string return_type;
+        position = skip_type_qualifiers(prototype, position, return_type);
+        const auto name = read_identifier(prototype, position);
+        if (is_builtin_type(return_type) && !name.empty()) {
+            function_returns[name] = return_type;
+        }
+    }
+}
+
+std::vector<std::pair<std::string, std::string>> parse_parameter_types(const std::string& parameters) {
+    std::vector<std::pair<std::string, std::string>> result;
+    const auto trimmed_parameters = trim(parameters);
+    if (trimmed_parameters.empty() || trimmed_parameters == "void") {
+        return result;
+    }
+
+    for (const auto& parameter : split_parameters(parameters)) {
+        std::size_t position = 0;
+        std::string type;
+        position = skip_type_qualifiers(parameter, position, type);
+        if (!is_builtin_type(type) || vector_width(type) == 0) {
+            continue;
+        }
+        const auto name = read_identifier(parameter, position);
+        if (name.empty()) {
+            continue;
+        }
+        const auto after_name = skip_space(parameter, position);
+        if (after_name < parameter.size() && parameter[after_name] == '[') {
+            continue;
+        }
+        result.emplace_back(name, type);
+    }
+    return result;
+}
+
+std::string lookup_variable(const std::vector<SymbolTypes>& scopes, const std::string& name) {
+    for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+        const auto found = it->find(name);
+        if (found != it->end()) {
+            return found->second;
+        }
+    }
+    return {};
+}
+
+void collect_variable_types_from_line(const std::string& stripped_line, SymbolTypes& current_scope) {
+    if (stripped_line.find('{') != std::string::npos || stripped_line.find('}') != std::string::npos) {
+        return;
+    }
+
     std::size_t position = 0;
-    const auto type = read_identifier(line, position);
+    std::string type;
+    position = skip_type_qualifiers(stripped_line, position, type);
     if (!is_builtin_type(type) || vector_width(type) == 0) {
         return;
     }
 
-    while (position < line.size()) {
-        auto name = read_identifier(line, position);
+    while (position < stripped_line.size()) {
+        const auto name = read_identifier(stripped_line, position);
         if (name.empty()) {
             break;
         }
-        symbols[name] = type;
 
-        position = line.find(',', position);
-        if (position == std::string::npos) {
+        const auto after_name = skip_space(stripped_line, position);
+        if (after_name < stripped_line.size() && stripped_line[after_name] == '(') {
+            return;
+        }
+
+        if (after_name >= stripped_line.size() || stripped_line[after_name] != '[') {
+            current_scope[name] = type;
+        }
+
+        int paren_depth = 0;
+        int bracket_depth = 0;
+        int brace_depth = 0;
+        bool found_comma = false;
+        while (position < stripped_line.size()) {
+            const char ch = stripped_line[position];
+            if (ch == '(') {
+                ++paren_depth;
+            } else if (ch == ')' && paren_depth > 0) {
+                --paren_depth;
+            } else if (ch == '[') {
+                ++bracket_depth;
+            } else if (ch == ']' && bracket_depth > 0) {
+                --bracket_depth;
+            } else if (ch == '{') {
+                ++brace_depth;
+            } else if (ch == '}' && brace_depth > 0) {
+                --brace_depth;
+            } else if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) {
+                if (ch == ';') {
+                    return;
+                }
+                if (ch == ',') {
+                    ++position;
+                    found_comma = true;
+                    break;
+                }
+            }
+            ++position;
+        }
+        if (!found_comma) {
             break;
         }
-        ++position;
     }
 }
 
-int swizzle_width_at_end(const std::string& expression) {
-    const auto dot = expression.find_last_of('.');
-    if (dot == std::string::npos || dot + 1 >= expression.size()) {
-        return 0;
+bool is_swizzle_char(char value) {
+    return value == 'x' || value == 'y' || value == 'z' || value == 'w' || value == 'r' || value == 'g' ||
+           value == 'b' || value == 'a' || value == 's' || value == 't' || value == 'p' || value == 'q';
+}
+
+bool has_top_level_comma(const std::string& expression) {
+    int paren_depth = 0;
+    int bracket_depth = 0;
+    int brace_depth = 0;
+    for (const char ch : expression) {
+        if (ch == '(') {
+            ++paren_depth;
+        } else if (ch == ')' && paren_depth > 0) {
+            --paren_depth;
+        } else if (ch == '[') {
+            ++bracket_depth;
+        } else if (ch == ']' && bracket_depth > 0) {
+            --bracket_depth;
+        } else if (ch == '{') {
+            ++brace_depth;
+        } else if (ch == '}' && brace_depth > 0) {
+            --brace_depth;
+        } else if (ch == ',' && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_postfix_base(const std::string& expression) {
+    if (expression.empty()) {
+        return false;
     }
 
-    int width = 0;
-    for (std::size_t i = dot + 1; i < expression.size(); ++i) {
-        const char value = expression[i];
-        const bool is_swizzle = value == 'x' || value == 'y' || value == 'z' || value == 'w' || value == 'r' ||
-                                value == 'g' || value == 'b' || value == 'a' || value == 's' || value == 't' ||
-                                value == 'p' || value == 'q';
-        if (!is_swizzle) {
-            return 0;
+    int paren_depth = 0;
+    int bracket_depth = 0;
+    bool prev_ident = false;
+    bool saw_space_after_ident = false;
+
+    for (const char ch : expression) {
+        if (paren_depth == 0 && bracket_depth == 0) {
+            if (ch == '(') {
+                ++paren_depth;
+                prev_ident = false;
+                saw_space_after_ident = false;
+            } else if (ch == '[') {
+                ++bracket_depth;
+                prev_ident = false;
+                saw_space_after_ident = false;
+            } else if (ch == '.') {
+                prev_ident = false;
+                saw_space_after_ident = false;
+            } else if (is_identifier_char(ch)) {
+                if (saw_space_after_ident) {
+                    return false;
+                }
+                prev_ident = true;
+            } else if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
+                if (prev_ident) {
+                    saw_space_after_ident = true;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            if (ch == '(') {
+                ++paren_depth;
+            } else if (ch == ')') {
+                if (paren_depth == 0) {
+                    return false;
+                }
+                --paren_depth;
+            } else if (ch == '[') {
+                ++bracket_depth;
+            } else if (ch == ']') {
+                if (bracket_depth == 0) {
+                    return false;
+                }
+                --bracket_depth;
+            }
         }
-        ++width;
     }
-    return width;
+
+    return paren_depth == 0 && bracket_depth == 0;
 }
 
 std::string strip_wrapping_parentheses(std::string expression) {
@@ -427,113 +618,269 @@ std::string strip_wrapping_parentheses(std::string expression) {
     return expression;
 }
 
-int infer_expression_width(const std::string& expression, const SymbolTypes& symbols) {
+ExprType infer_expression_type(
+    const std::string& expression,
+    const std::vector<SymbolTypes>& scopes,
+    const SymbolTypes& function_returns) {
     const auto trimmed = strip_wrapping_parentheses(expression);
-    const int swizzle_width = swizzle_width_at_end(trimmed);
-    if (swizzle_width != 0) {
-        return swizzle_width;
+    if (trimmed.empty()) {
+        return {};
     }
 
     std::size_t position = 0;
     const auto name = read_identifier(trimmed, position);
-    if (name.empty()) {
-        return 0;
-    }
-
-    const auto after_name = skip_space(trimmed, position);
-    if (after_name < trimmed.size() && trimmed[after_name] == '(') {
-        if (name == "texture" || name == "textureLod" || name.rfind("stscr_texture", 0) == 0) {
-            return 4;
+    if (!name.empty()) {
+        if (position == trimmed.size()) {
+            const auto var_type = lookup_variable(scopes, name);
+            if (!var_type.empty()) {
+                return expr_type_from_glsl_type(var_type);
+            }
+            return {};
         }
-        if (name.size() == 4 && name[0] == 'v' && name[1] == 'e' && name[2] == 'c' && name[3] >= '2' &&
-            name[3] <= '4') {
-            return name[3] - '0';
+
+        const auto after_name = skip_space(trimmed, position);
+        if (after_name < trimmed.size() && trimmed[after_name] == '(') {
+            const auto close = find_matching_paren(trimmed, after_name);
+            if (close == trimmed.size() - 1) {
+                if (name == "texture" || name == "textureLod" || name.rfind("stscr_texture", 0) == 0) {
+                    return {4, 'f'};
+                }
+                if (vector_width(name) > 0) {
+                    return expr_type_from_glsl_type(name);
+                }
+                const auto found = function_returns.find(name);
+                if (found != function_returns.end()) {
+                    return expr_type_from_glsl_type(found->second);
+                }
+                return {};
+            }
         }
     }
 
-    const auto found = symbols.find(name);
-    if (found != symbols.end()) {
-        return vector_width(found->second);
+    const auto dot = trimmed.find_last_of('.');
+    if (dot != std::string::npos && dot > 0 && dot + 1 < trimmed.size()) {
+        const auto swizzle = trimmed.substr(dot + 1);
+        if (swizzle.size() <= 4 && std::all_of(swizzle.begin(), swizzle.end(), is_swizzle_char)) {
+            const auto base = trim(trimmed.substr(0, dot));
+            if (is_postfix_base(base)) {
+                const auto base_type = infer_expression_type(base, scopes, function_returns);
+                return {static_cast<int>(swizzle.size()), base_type.kind};
+            }
+        }
     }
 
-    return 0;
+    return {};
 }
 
-std::string normalize_expression_to_target(const std::string& expression, const std::string& target_type, const SymbolTypes& symbols) {
-    const int target_width = vector_width(target_type);
-    const int expression_width = infer_expression_width(expression, symbols);
-    if (target_width > 0 && expression_width > target_width) {
-        return vector_type_for_width(target_width) + "(" + trim(expression) + ")";
-    }
-    return expression;
+bool should_wrap_truncation(
+    const std::string& stripped_expr,
+    const std::string& target_type,
+    const std::vector<SymbolTypes>& scopes,
+    const SymbolTypes& function_returns) {
+    const auto target = expr_type_from_glsl_type(target_type);
+    const auto expr = infer_expression_type(stripped_expr, scopes, function_returns);
+    return target.width > 0 && expr.width > target.width && target.kind != 'b' &&
+           (expr.kind == '\0' || expr.kind == target.kind);
 }
 
-std::string normalize_line_vector_truncation(const std::string& line, const SymbolTypes& symbols, const std::string& return_type) {
-    const auto semicolon = line.find(';');
+std::string normalize_line_vector_truncation(
+    const std::string& raw_line,
+    const std::string& stripped_line,
+    const std::vector<SymbolTypes>& scopes,
+    const SymbolTypes& function_returns,
+    const std::string& return_type) {
+    if (stripped_line.find('{') != std::string::npos || stripped_line.find('}') != std::string::npos) {
+        return raw_line;
+    }
+
+    const auto semicolon = stripped_line.find(';');
     if (semicolon == std::string::npos) {
-        return line;
+        return raw_line;
     }
 
     std::size_t position = 0;
-    const auto first = read_identifier(line, position);
+    std::string first;
+    position = skip_type_qualifiers(stripped_line, position, first);
 
     if (is_builtin_type(first) && vector_width(first) > 0) {
-        const auto equals = line.find('=', position);
-        if (equals != std::string::npos && equals < semicolon) {
-            const auto prefix = line.substr(0, equals + 1);
-            const auto expression = line.substr(equals + 1, semicolon - equals - 1);
-            return prefix + normalize_expression_to_target(expression, first, symbols) + line.substr(semicolon);
+        const auto var_name = read_identifier(stripped_line, position);
+        if (!var_name.empty()) {
+            const auto eq = skip_space(stripped_line, position);
+            if (eq < semicolon && stripped_line[eq] == '=' &&
+                (eq + 1 >= semicolon || stripped_line[eq + 1] != '=')) {
+                const auto stripped_expr = stripped_line.substr(eq + 1, semicolon - eq - 1);
+                const auto raw_expr = raw_line.substr(eq + 1, semicolon - eq - 1);
+                if (!has_top_level_comma(stripped_expr) &&
+                    should_wrap_truncation(stripped_expr, first, scopes, function_returns)) {
+                    return raw_line.substr(0, eq + 1) + " " + first + "(" + trim(raw_expr) + ")" +
+                           raw_line.substr(semicolon);
+                }
+            }
+        }
+        return raw_line;
+    }
+
+    std::size_t plain_pos = 0;
+    const auto leading = read_identifier(stripped_line, plain_pos);
+    if (leading == "return" && !return_type.empty() && plain_pos < semicolon) {
+        const auto stripped_expr = stripped_line.substr(plain_pos, semicolon - plain_pos);
+        const auto raw_expr = raw_line.substr(plain_pos, semicolon - plain_pos);
+        if (!has_top_level_comma(stripped_expr) &&
+            should_wrap_truncation(stripped_expr, return_type, scopes, function_returns)) {
+            return raw_line.substr(0, plain_pos) + " " + return_type + "(" + trim(raw_expr) + ")" +
+                   raw_line.substr(semicolon);
+        }
+        return raw_line;
+    }
+
+    if (!leading.empty()) {
+        const auto eq = skip_space(stripped_line, plain_pos);
+        if (eq < semicolon && stripped_line[eq] == '=' && (eq + 1 >= semicolon || stripped_line[eq + 1] != '=')) {
+            const auto lhs_type = lookup_variable(scopes, leading);
+            if (!lhs_type.empty()) {
+                const auto stripped_expr = stripped_line.substr(eq + 1, semicolon - eq - 1);
+                const auto raw_expr = raw_line.substr(eq + 1, semicolon - eq - 1);
+                if (!has_top_level_comma(stripped_expr) &&
+                    should_wrap_truncation(stripped_expr, lhs_type, scopes, function_returns)) {
+                    return raw_line.substr(0, eq + 1) + " " + lhs_type + "(" + trim(raw_expr) + ")" +
+                           raw_line.substr(semicolon);
+                }
+            }
         }
     }
 
-    if (first == "return" && !return_type.empty()) {
-        const auto expression = line.substr(position, semicolon - position);
-        return line.substr(0, position) + " " + normalize_expression_to_target(expression, return_type, symbols) +
-               line.substr(semicolon);
+    return raw_line;
+}
+
+SymbolTypes parse_for_loop_variables(const std::string& stripped_line) {
+    SymbolTypes loop_vars;
+    std::size_t position = 0;
+    const auto keyword = read_identifier(stripped_line, position);
+    if (keyword != "for") {
+        return loop_vars;
     }
 
-    const auto equals = line.find('=');
-    if (equals != std::string::npos && equals < semicolon) {
-        std::size_t lhs_position = 0;
-        const auto lhs = read_identifier(line, lhs_position);
-        const auto found = symbols.find(lhs);
-        if (found != symbols.end()) {
-            const auto expression = line.substr(equals + 1, semicolon - equals - 1);
-            return line.substr(0, equals + 1) + normalize_expression_to_target(expression, found->second, symbols) +
-                   line.substr(semicolon);
-        }
+    const auto open = skip_space(stripped_line, position);
+    if (open >= stripped_line.size() || stripped_line[open] != '(') {
+        return loop_vars;
     }
 
-    return line;
+    const auto close = find_matching_paren(stripped_line, open);
+    if (close == std::string::npos) {
+        return loop_vars;
+    }
+
+    const auto header = stripped_line.substr(open + 1, close - open - 1);
+    const auto first_semi = header.find(';');
+    if (first_semi == std::string::npos) {
+        return loop_vars;
+    }
+
+    collect_variable_types_from_line(header.substr(0, first_semi + 1), loop_vars);
+    return loop_vars;
 }
 
 std::string normalize_implicit_vector_truncation(const std::string& source) {
-    SymbolTypes symbols;
-    collect_function_return_types(source, symbols);
+    SymbolTypes function_returns;
+    collect_function_return_types(source, function_returns);
 
-    std::istringstream input(source);
+    std::vector<SymbolTypes> scopes(1);
+    scopes[0]["iResolution"] = "vec3";
+    scopes[0]["iTime"] = "float";
+    scopes[0]["iTimeDelta"] = "float";
+    scopes[0]["iFrame"] = "int";
+    scopes[0]["iMouse"] = "vec4";
+    scopes[0]["iDate"] = "vec4";
+    scopes[0]["iSampleRate"] = "float";
+    scopes[0]["gl_FragCoord"] = "vec4";
+
+    const auto stripped_source = strip_line_comments(source);
+    std::istringstream raw_input(source);
+    std::istringstream stripped_input(stripped_source);
     std::ostringstream output;
-    std::string line;
-    std::string current_return_type;
 
-    while (std::getline(input, line)) {
-        std::size_t position = 0;
-        const auto possible_return_type = read_identifier(line, position);
-        read_identifier(line, position);
-        const auto after_name = skip_space(line, position);
-        if (is_builtin_type(possible_return_type) && after_name < line.size() && line[after_name] == '(') {
-            const auto close = find_matching_paren(line, after_name);
-            if (close != std::string::npos && next_non_space_is_function_body(line, close + 1)) {
-                current_return_type = possible_return_type;
+    std::string raw_line;
+    std::string stripped_line;
+    std::string current_return_type;
+    int function_scope_depth = -1;
+
+    bool pending_is_function = false;
+    std::string pending_return_type;
+    std::vector<std::pair<std::string, std::string>> pending_params;
+    SymbolTypes pending_block_vars;
+
+    while (std::getline(raw_input, raw_line)) {
+        if (!std::getline(stripped_input, stripped_line)) {
+            stripped_line.clear();
+        }
+
+        const auto first_non_space = skip_space(stripped_line, 0);
+        if (first_non_space < stripped_line.size() && stripped_line[first_non_space] != '{') {
+            pending_is_function = false;
+            pending_return_type.clear();
+            pending_params.clear();
+            pending_block_vars.clear();
+        }
+
+        if (scopes.size() == 1) {
+            std::string return_type;
+            std::size_t pos = skip_type_qualifiers(stripped_line, 0, return_type);
+            const auto name = read_identifier(stripped_line, pos);
+            const auto open = skip_space(stripped_line, pos);
+            if (!return_type.empty() && !name.empty() && !looks_like_control_statement(name) &&
+                open < stripped_line.size() && stripped_line[open] == '(') {
+                const auto close = find_matching_paren(stripped_line, open);
+                if (close != std::string::npos) {
+                    const auto after_close = skip_space(stripped_line, close + 1);
+                    if (after_close == stripped_line.size() || stripped_line[after_close] == '{') {
+                        pending_is_function = true;
+                        pending_return_type =
+                            (is_builtin_type(return_type) && vector_width(return_type) > 0) ? return_type
+                                                                                           : std::string{};
+                        pending_params = parse_parameter_types(stripped_line.substr(open + 1, close - open - 1));
+                    }
+                }
             }
         }
 
-        const auto normalized = normalize_line_vector_truncation(line, symbols, current_return_type);
-        collect_variable_types_from_line(normalized, symbols);
+        const auto loop_vars = parse_for_loop_variables(stripped_line);
+        if (!loop_vars.empty()) {
+            pending_block_vars = loop_vars;
+        }
+
+        const auto normalized =
+            normalize_line_vector_truncation(raw_line, stripped_line, scopes, function_returns, current_return_type);
+        collect_variable_types_from_line(stripped_line, scopes.back());
         output << normalized << '\n';
 
-        if (line.find('}') != std::string::npos && line.find('{') == std::string::npos) {
-            current_return_type.clear();
+        for (const char ch : stripped_line) {
+            if (ch == '{') {
+                scopes.emplace_back();
+                if (pending_is_function) {
+                    for (const auto& [param_name, param_type] : pending_params) {
+                        scopes.back()[param_name] = param_type;
+                    }
+                    current_return_type = pending_return_type;
+                    function_scope_depth = static_cast<int>(scopes.size()) - 1;
+                    pending_is_function = false;
+                    pending_return_type.clear();
+                    pending_params.clear();
+                }
+                if (!pending_block_vars.empty()) {
+                    for (const auto& [var_name, var_type] : pending_block_vars) {
+                        scopes.back()[var_name] = var_type;
+                    }
+                    pending_block_vars.clear();
+                }
+            } else if (ch == '}') {
+                if (scopes.size() > 1) {
+                    scopes.pop_back();
+                }
+                if (static_cast<int>(scopes.size()) <= function_scope_depth) {
+                    current_return_type.clear();
+                    function_scope_depth = -1;
+                }
+            }
         }
     }
 
