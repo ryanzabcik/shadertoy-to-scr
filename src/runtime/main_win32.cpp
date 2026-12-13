@@ -81,6 +81,13 @@ struct ScreenRect {
     int height = 1;
 };
 
+struct GlRect {
+    GLint x = 0;
+    GLint y = 0;
+    GLsizei width = 0;
+    GLsizei height = 0;
+};
+
 struct GlApi {
     GlCreateShader create_shader = nullptr;
     GlShaderSource shader_source = nullptr;
@@ -154,6 +161,7 @@ struct AppState {
     GLsizei viewport_width = 1;
     GLsizei viewport_height = 1;
     bool viewport_dirty = true;
+    std::vector<GlRect> monitor_scissor_rects;
     std::time_t cached_date_time = 0;
     GLfloat cached_date[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float mouse_x = 0.0f;
@@ -600,6 +608,65 @@ ScreenRect virtual_screen_bounds() {
     };
 }
 
+struct MonitorScissorContext {
+    POINT client_origin{};
+    GLsizei viewport_width = 1;
+    GLsizei viewport_height = 1;
+    std::vector<GlRect>* rects = nullptr;
+};
+
+BOOL CALLBACK collect_monitor_scissor_rect(HMONITOR monitor, HDC, LPRECT, LPARAM user_data) {
+    auto* context = reinterpret_cast<MonitorScissorContext*>(user_data);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info) == FALSE) {
+        return TRUE;
+    }
+
+    const long left = std::max<long>(0, info.rcMonitor.left - context->client_origin.x);
+    const long top = std::max<long>(0, info.rcMonitor.top - context->client_origin.y);
+    const long right = std::min<long>(context->viewport_width, info.rcMonitor.right - context->client_origin.x);
+    const long bottom = std::min<long>(context->viewport_height, info.rcMonitor.bottom - context->client_origin.y);
+    if (right <= left || bottom <= top) {
+        return TRUE;
+    }
+
+    context->rects->push_back({
+        static_cast<GLint>(left),
+        static_cast<GLint>(context->viewport_height - bottom),
+        static_cast<GLsizei>(right - left),
+        static_cast<GLsizei>(bottom - top),
+    });
+    return TRUE;
+}
+
+void update_monitor_scissor_rects(AppState& app) {
+    app.monitor_scissor_rects.clear();
+    if (app.window == nullptr) {
+        return;
+    }
+
+    POINT client_origin{0, 0};
+    if (ClientToScreen(app.window, &client_origin) == FALSE) {
+        return;
+    }
+
+    MonitorScissorContext context{
+        client_origin,
+        app.viewport_width,
+        app.viewport_height,
+        &app.monitor_scissor_rects,
+    };
+    EnumDisplayMonitors(nullptr, nullptr, collect_monitor_scissor_rect, reinterpret_cast<LPARAM>(&context));
+
+    if (app.monitor_scissor_rects.size() == 1) {
+        const GlRect& only = app.monitor_scissor_rects.front();
+        if (only.x == 0 && only.y == 0 && only.width == app.viewport_width && only.height == app.viewport_height) {
+            app.monitor_scissor_rects.clear();
+        }
+    }
+}
+
 BOOL CALLBACK collect_max_refresh_rate(HMONITOR monitor, HDC, LPRECT, LPARAM user_data) {
     auto* max_refresh = reinterpret_cast<std::uint32_t*>(user_data);
     MONITORINFOEXW info{};
@@ -764,12 +831,22 @@ bool should_dismiss_for_mouse_move(HWND window, AppState& app, LPARAM l_param) {
 void render_frame(AppState& app) {
     if (app.viewport_dirty) {
         glViewport(0, 0, app.viewport_width, app.viewport_height);
+        update_monitor_scissor_rects(app);
         app.viewport_dirty = false;
     }
     app.gl.use_program(app.program.id);
     update_shadertoy_uniforms(app);
     bind_fullscreen_geometry(app.gl, app.geometry);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (app.monitor_scissor_rects.empty()) {
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    } else {
+        glEnable(GL_SCISSOR_TEST);
+        for (const GlRect& rect : app.monitor_scissor_rects) {
+            glScissor(rect.x, rect.y, rect.width, rect.height);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        glDisable(GL_SCISSOR_TEST);
+    }
     SwapBuffers(app.device_context);
 
     if (app.sleep_limit_fps != 0) {
