@@ -12,10 +12,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <cstddef>
-#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -71,6 +72,14 @@ constexpr GLenum kTextureCubeMap = 0x8513;
 constexpr GLenum kTextureCubeMapPositiveX = 0x8515;
 constexpr float kSampleRate = 44100.0f;
 constexpr int kMouseDismissDistance = 4;
+constexpr UINT kWmDpiChanged = 0x02E0;
+
+struct ScreenRect {
+    int x = 0;
+    int y = 0;
+    int width = 1;
+    int height = 1;
+};
 
 struct GlApi {
     GlCreateShader create_shader = nullptr;
@@ -536,7 +545,88 @@ void initialize_static_uniforms(const AppState& app) {
     bind_channel_textures(app);
 }
 
+template <typename T>
+bool load_module_function(HMODULE module, const char* name, T& target) {
+    if (module == nullptr) {
+        target = nullptr;
+        return false;
+    }
+    const FARPROC proc = GetProcAddress(module, name);
+    if (proc == nullptr) {
+        target = nullptr;
+        return false;
+    }
+    static_assert(sizeof(target) == sizeof(proc), "Function pointer size mismatch");
+    std::memcpy(&target, &proc, sizeof(target));
+    return true;
+}
+
+void enable_dpi_awareness() {
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    using SetDpiContextFn = BOOL(WINAPI*)(HANDLE);
+    SetDpiContextFn set_dpi_context = nullptr;
+    if (load_module_function(user32, "SetProcessDpiAwarenessContext", set_dpi_context)) {
+        const auto per_monitor_v2 = reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(-4));
+        const auto per_monitor_v1 = reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(-3));
+        if (set_dpi_context(per_monitor_v2) != FALSE || set_dpi_context(per_monitor_v1) != FALSE) {
+            return;
+        }
+    }
+
+    using SetDpiAwareFn = BOOL(WINAPI*)();
+    SetDpiAwareFn set_dpi_aware = nullptr;
+    if (load_module_function(user32, "SetProcessDPIAware", set_dpi_aware)) {
+        set_dpi_aware();
+    }
+}
+
+ScreenRect virtual_screen_bounds() {
+    const int virtual_width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int virtual_height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (virtual_width > 0 && virtual_height > 0) {
+        return {
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            virtual_width,
+            virtual_height,
+        };
+    }
+
+    return {
+        0,
+        0,
+        std::max(1, GetSystemMetrics(SM_CXSCREEN)),
+        std::max(1, GetSystemMetrics(SM_CYSCREEN)),
+    };
+}
+
+BOOL CALLBACK collect_max_refresh_rate(HMONITOR monitor, HDC, LPRECT, LPARAM user_data) {
+    auto* max_refresh = reinterpret_cast<std::uint32_t*>(user_data);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info) == FALSE) {
+        return TRUE;
+    }
+
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) == FALSE) {
+        return TRUE;
+    }
+
+    if (mode.dmDisplayFrequency > 1 && mode.dmDisplayFrequency <= 1000) {
+        *max_refresh = std::max(*max_refresh, static_cast<std::uint32_t>(mode.dmDisplayFrequency));
+    }
+    return TRUE;
+}
+
 std::uint32_t display_refresh_rate(HDC device_context) {
+    std::uint32_t max_refresh = 0;
+    EnumDisplayMonitors(nullptr, nullptr, collect_max_refresh_rate, reinterpret_cast<LPARAM>(&max_refresh));
+    if (max_refresh > 1) {
+        return max_refresh;
+    }
+
     const int refresh = GetDeviceCaps(device_context, VREFRESH);
     if (refresh > 1 && refresh <= 1000) {
         return static_cast<std::uint32_t>(refresh);
@@ -718,6 +808,39 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w_param, LPARAM l
             g_app.viewport_height = std::max<GLsizei>(1, static_cast<GLsizei>(HIWORD(l_param)));
             g_app.viewport_dirty = true;
             return 0;
+        case WM_GETMINMAXINFO: {
+            auto* info = reinterpret_cast<MINMAXINFO*>(l_param);
+            const ScreenRect bounds = virtual_screen_bounds();
+            info->ptMaxSize.x = std::max(info->ptMaxSize.x, static_cast<LONG>(bounds.width));
+            info->ptMaxSize.y = std::max(info->ptMaxSize.y, static_cast<LONG>(bounds.height));
+            info->ptMaxTrackSize.x = std::max(info->ptMaxTrackSize.x, static_cast<LONG>(bounds.width));
+            info->ptMaxTrackSize.y = std::max(info->ptMaxTrackSize.y, static_cast<LONG>(bounds.height));
+            return 0;
+        }
+        case kWmDpiChanged:
+            return 0;
+        case WM_DISPLAYCHANGE: {
+            const ScreenRect bounds = virtual_screen_bounds();
+            SetWindowPos(
+                window,
+                HWND_TOPMOST,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+            record_initial_mouse_position(window, g_app);
+            if (g_app.window != nullptr) {
+                update_viewport_from_window(g_app);
+            }
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(l_param) == HTCLIENT) {
+                SetCursor(nullptr);
+                return TRUE;
+            }
+            return DefWindowProcW(window, message, w_param, l_param);
         case WM_LBUTTONUP:
             update_mouse_position_from_message(g_app, l_param);
             return 0;
@@ -736,6 +859,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w_param, LPARAM l
 bool create_saver_window(HINSTANCE instance, HWND& window, std::string& error) {
     const wchar_t* class_name = L"stscr_screensaver_window";
     WNDCLASSW window_class{};
+    window_class.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
     window_class.lpfnWndProc = window_proc;
     window_class.hInstance = instance;
     window_class.lpszClassName = class_name;
@@ -746,17 +870,16 @@ bool create_saver_window(HINSTANCE instance, HWND& window, std::string& error) {
         return false;
     }
 
-    const int width = GetSystemMetrics(SM_CXSCREEN);
-    const int height = GetSystemMetrics(SM_CYSCREEN);
+    const ScreenRect bounds = virtual_screen_bounds();
     window = CreateWindowExW(
         WS_EX_TOPMOST,
         class_name,
         L"shadertoy-to-scr",
-        WS_POPUP | WS_VISIBLE,
-        0,
-        0,
-        width,
-        height,
+        WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
         nullptr,
         nullptr,
         instance,
@@ -767,6 +890,15 @@ bool create_saver_window(HINSTANCE instance, HWND& window, std::string& error) {
         return false;
     }
 
+    SetWindowPos(
+        window,
+        HWND_TOPMOST,
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    SetForegroundWindow(window);
     ShowCursor(FALSE);
     return true;
 }
@@ -836,6 +968,8 @@ bool is_config_request(LPWSTR command_line) {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
+    enable_dpi_awareness();
+
     if (is_config_request(GetCommandLineW())) {
         MessageBoxA(nullptr, "This screensaver does not have configurable options yet.", "shadertoy-to-scr", MB_OK);
         return 0;

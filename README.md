@@ -66,7 +66,7 @@ Frame rate syncs to the display by default. Package a fixed cap or unlock render
 .\build\stscr_packager.exe .\examples\minimal.frag --unlock-fps
 ```
 
-The generated screensaver exits on keyboard input, mouse button input, mouse wheel input, or real mouse movement.
+The generated screensaver spans across all connected displays and exits on keyboard input, mouse button input, mouse wheel input, or real mouse movement.
 
 Run it:
 
