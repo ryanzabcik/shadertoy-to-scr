@@ -20,6 +20,7 @@ struct FrameLimit {
 struct ShaderPackage {
     std::string shader_source;
     FrameLimit frame_limit;
+    float render_scale = 1.0f;
 };
 
 struct PackageReadResult {

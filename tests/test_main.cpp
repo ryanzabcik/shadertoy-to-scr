@@ -2,6 +2,7 @@
 #include "stscr/shader/ShadertoyTranslator.h"
 #include "stscr/util/FileIo.h"
 
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -226,6 +227,7 @@ void test_package_round_trip() {
     const stscr::package::ShaderPackage package{
         "translated shader",
         {stscr::package::FrameLimitMode::Fixed, 30},
+        0.5f,
     };
     const auto packaged = stscr::package::append_package_to_executable(temp, output, package);
     expect(packaged.ok, "package appended to executable");
@@ -235,6 +237,7 @@ void test_package_round_trip() {
     expect(read.package.shader_source == package.shader_source, "shader source survives package round trip");
     expect(read.package.frame_limit.mode == stscr::package::FrameLimitMode::Fixed, "frame limit mode round trips");
     expect(read.package.frame_limit.target_fps == 30, "fixed FPS target round trips");
+    expect(std::abs(read.package.render_scale - 0.5f) < 1e-5f, "render scale round trips");
 
     std::filesystem::remove(temp);
     std::filesystem::remove(output);

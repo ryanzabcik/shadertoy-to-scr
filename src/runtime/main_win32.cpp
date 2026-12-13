@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -56,6 +57,12 @@ using GlVertexAttribPointer = void(APIENTRY*)(GLuint, GLint, GLenum, GLboolean, 
 using GlGenVertexArrays = void(APIENTRY*)(GLsizei, GLuint*);
 using GlBindVertexArray = void(APIENTRY*)(GLuint);
 using GlDeleteVertexArrays = void(APIENTRY*)(GLsizei, const GLuint*);
+using GlGenFramebuffers = void(APIENTRY*)(GLsizei, GLuint*);
+using GlBindFramebuffer = void(APIENTRY*)(GLenum, GLuint);
+using GlFramebufferTexture2D = void(APIENTRY*)(GLenum, GLenum, GLenum, GLuint, GLint);
+using GlCheckFramebufferStatus = GLenum(APIENTRY*)(GLenum);
+using GlDeleteFramebuffers = void(APIENTRY*)(GLsizei, const GLuint*);
+using GlBlitFramebuffer = void(APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 using WglSwapInterval = BOOL(WINAPI*)(int);
 
 constexpr GLuint kPositionAttribute = 0;
@@ -70,6 +77,12 @@ constexpr GLenum kStaticDraw = 0x88E4;
 constexpr GLenum kClampToEdge = 0x812F;
 constexpr GLenum kTextureCubeMap = 0x8513;
 constexpr GLenum kTextureCubeMapPositiveX = 0x8515;
+constexpr GLenum kFramebuffer = 0x8D40;
+constexpr GLenum kReadFramebuffer = 0x8CA8;
+constexpr GLenum kDrawFramebuffer = 0x8CA9;
+constexpr GLenum kColorAttachment0 = 0x8CE0;
+constexpr GLenum kFramebufferComplete = 0x8CD5;
+constexpr GLenum kRgba8 = 0x8058;
 constexpr float kSampleRate = 44100.0f;
 constexpr int kMouseDismissDistance = 4;
 constexpr UINT kWmDpiChanged = 0x02E0;
@@ -120,6 +133,12 @@ struct GlApi {
     GlGenVertexArrays gen_vertex_arrays = nullptr;
     GlBindVertexArray bind_vertex_array = nullptr;
     GlDeleteVertexArrays delete_vertex_arrays = nullptr;
+    GlGenFramebuffers gen_framebuffers = nullptr;
+    GlBindFramebuffer bind_framebuffer = nullptr;
+    GlFramebufferTexture2D framebuffer_texture_2d = nullptr;
+    GlCheckFramebufferStatus check_framebuffer_status = nullptr;
+    GlDeleteFramebuffers delete_framebuffers = nullptr;
+    GlBlitFramebuffer blit_framebuffer = nullptr;
     WglSwapInterval swap_interval = nullptr;
 };
 
@@ -162,6 +181,12 @@ struct AppState {
     GLsizei viewport_height = 1;
     bool viewport_dirty = true;
     std::vector<GlRect> monitor_scissor_rects;
+    float render_scale = 1.0f;
+    GLuint render_fbo = 0;
+    GLuint render_texture = 0;
+    GLsizei render_width = 1;
+    GLsizei render_height = 1;
+    std::vector<GlRect> render_scissor_rects;
     std::time_t cached_date_time = 0;
     GLfloat cached_date[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float mouse_x = 0.0f;
@@ -267,7 +292,19 @@ bool load_gl_api(GlApi& gl, std::string& error) {
     load_optional_gl_function(gl.gen_vertex_arrays, "glGenVertexArrays");
     load_optional_gl_function(gl.bind_vertex_array, "glBindVertexArray");
     load_optional_gl_function(gl.delete_vertex_arrays, "glDeleteVertexArrays");
+    load_optional_gl_function(gl.gen_framebuffers, "glGenFramebuffers");
+    load_optional_gl_function(gl.bind_framebuffer, "glBindFramebuffer");
+    load_optional_gl_function(gl.framebuffer_texture_2d, "glFramebufferTexture2D");
+    load_optional_gl_function(gl.check_framebuffer_status, "glCheckFramebufferStatus");
+    load_optional_gl_function(gl.delete_framebuffers, "glDeleteFramebuffers");
+    load_optional_gl_function(gl.blit_framebuffer, "glBlitFramebuffer");
     return true;
+}
+
+bool supports_framebuffers(const GlApi& gl) {
+    return gl.gen_framebuffers != nullptr && gl.bind_framebuffer != nullptr &&
+           gl.framebuffer_texture_2d != nullptr && gl.check_framebuffer_status != nullptr &&
+           gl.delete_framebuffers != nullptr && gl.blit_framebuffer != nullptr;
 }
 
 std::string get_shader_log(const GlApi& gl, GLuint shader) {
@@ -667,6 +704,87 @@ void update_monitor_scissor_rects(AppState& app) {
     }
 }
 
+void destroy_render_target(AppState& app) {
+    if (app.render_fbo != 0 && app.gl.delete_framebuffers != nullptr) {
+        app.gl.delete_framebuffers(1, &app.render_fbo);
+        app.render_fbo = 0;
+    }
+    if (app.render_texture != 0) {
+        glDeleteTextures(1, &app.render_texture);
+        app.render_texture = 0;
+    }
+    app.render_scissor_rects.clear();
+}
+
+void update_render_target(AppState& app) {
+    destroy_render_target(app);
+    app.render_width = app.viewport_width;
+    app.render_height = app.viewport_height;
+
+    if (app.render_scale >= 0.999f || !supports_framebuffers(app.gl)) {
+        return;
+    }
+
+    const GLsizei target_width =
+        std::max<GLsizei>(1, static_cast<GLsizei>(std::lround(static_cast<double>(app.viewport_width) * app.render_scale)));
+    const GLsizei target_height =
+        std::max<GLsizei>(1, static_cast<GLsizei>(std::lround(static_cast<double>(app.viewport_height) * app.render_scale)));
+
+    glGenTextures(1, &app.render_texture);
+    if (app.render_texture == 0) {
+        return;
+    }
+    glBindTexture(GL_TEXTURE_2D, app.render_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+    glTexImage2D(GL_TEXTURE_2D, 0, kRgba8, target_width, target_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    app.gl.gen_framebuffers(1, &app.render_fbo);
+    if (app.render_fbo == 0) {
+        destroy_render_target(app);
+        return;
+    }
+    app.gl.bind_framebuffer(kFramebuffer, app.render_fbo);
+    app.gl.framebuffer_texture_2d(kFramebuffer, kColorAttachment0, GL_TEXTURE_2D, app.render_texture, 0);
+    const GLenum status = app.gl.check_framebuffer_status(kFramebuffer);
+    if (status != kFramebufferComplete) {
+        app.gl.bind_framebuffer(kFramebuffer, 0);
+        destroy_render_target(app);
+        return;
+    }
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    app.gl.bind_framebuffer(kFramebuffer, 0);
+
+    app.render_width = target_width;
+    app.render_height = target_height;
+
+    if (!app.monitor_scissor_rects.empty()) {
+        const double scale_x = static_cast<double>(app.render_width) / static_cast<double>(app.viewport_width);
+        const double scale_y = static_cast<double>(app.render_height) / static_cast<double>(app.viewport_height);
+        app.render_scissor_rects.reserve(app.monitor_scissor_rects.size());
+        for (const GlRect& rect : app.monitor_scissor_rects) {
+            const auto left = std::max<GLint>(0, static_cast<GLint>(std::floor(rect.x * scale_x)) - 1);
+            const auto bottom = std::max<GLint>(0, static_cast<GLint>(std::floor(rect.y * scale_y)) - 1);
+            const auto right =
+                std::min<GLint>(app.render_width, static_cast<GLint>(std::ceil((rect.x + rect.width) * scale_x)) + 1);
+            const auto top =
+                std::min<GLint>(app.render_height, static_cast<GLint>(std::ceil((rect.y + rect.height) * scale_y)) + 1);
+            if (right > left && top > bottom) {
+                app.render_scissor_rects.push_back({
+                    left,
+                    bottom,
+                    static_cast<GLsizei>(right - left),
+                    static_cast<GLsizei>(top - bottom),
+                });
+            }
+        }
+    }
+}
+
 BOOL CALLBACK collect_max_refresh_rate(HMONITOR monitor, HDC, LPRECT, LPARAM user_data) {
     auto* max_refresh = reinterpret_cast<std::uint32_t*>(user_data);
     MONITORINFOEXW info{};
@@ -756,8 +874,10 @@ void update_shadertoy_uniforms(AppState& app) {
     update_cached_date(app);
 
     const GLfloat channel_times[4] = {elapsed, elapsed, elapsed, elapsed};
-    const auto flip_y = [&app](float y) {
-        return static_cast<float>(app.viewport_height) - y;
+    const float scale_x = static_cast<float>(app.render_width) / static_cast<float>(app.viewport_width);
+    const float scale_y = static_cast<float>(app.render_height) / static_cast<float>(app.viewport_height);
+    const auto flip_y = [&app, scale_y](float y) {
+        return static_cast<float>(app.render_height) - y * scale_y;
     };
     const auto flip_signed_y = [flip_y](float y) {
         const float sign = y < 0.0f ? -1.0f : 1.0f;
@@ -766,17 +886,17 @@ void update_shadertoy_uniforms(AppState& app) {
 
     set_uniform_3f(app.gl,
                    app.program.resolution_location,
-                   static_cast<float>(app.viewport_width),
-                   static_cast<float>(app.viewport_height),
+                   static_cast<float>(app.render_width),
+                   static_cast<float>(app.render_height),
                    1.0f);
     set_uniform_1f(app.gl, app.program.time_location, elapsed);
     set_uniform_1f(app.gl, app.program.time_delta_location, delta);
     set_uniform_1i(app.gl, app.program.frame_location, app.frame++);
     set_uniform_4f(app.gl,
                    app.program.mouse_location,
-                   app.mouse_x,
+                   app.mouse_x * scale_x,
                    flip_y(app.mouse_y),
-                   app.mouse_click_x,
+                   app.mouse_click_x * scale_x,
                    flip_signed_y(app.mouse_click_y));
     set_uniform_4f(app.gl,
                    app.program.date_location,
@@ -828,24 +948,44 @@ bool should_dismiss_for_mouse_move(HWND window, AppState& app, LPARAM l_param) {
            std::abs(y - app.initial_mouse_position.y) > kMouseDismissDistance;
 }
 
+void draw_fullscreen_scissored(const std::vector<GlRect>& scissor_rects) {
+    if (scissor_rects.empty()) {
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        return;
+    }
+
+    glEnable(GL_SCISSOR_TEST);
+    for (const GlRect& rect : scissor_rects) {
+        glScissor(rect.x, rect.y, rect.width, rect.height);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glDisable(GL_SCISSOR_TEST);
+}
+
 void render_frame(AppState& app) {
     if (app.viewport_dirty) {
-        glViewport(0, 0, app.viewport_width, app.viewport_height);
         update_monitor_scissor_rects(app);
+        update_render_target(app);
         app.viewport_dirty = false;
     }
+
     app.gl.use_program(app.program.id);
     update_shadertoy_uniforms(app);
     bind_fullscreen_geometry(app.gl, app.geometry);
-    if (app.monitor_scissor_rects.empty()) {
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    if (app.render_fbo != 0) {
+        app.gl.bind_framebuffer(kFramebuffer, app.render_fbo);
+        glViewport(0, 0, app.render_width, app.render_height);
+        draw_fullscreen_scissored(app.render_scissor_rects);
+
+        app.gl.bind_framebuffer(kReadFramebuffer, app.render_fbo);
+        app.gl.bind_framebuffer(kDrawFramebuffer, 0);
+        app.gl.blit_framebuffer(0, 0, app.render_width, app.render_height, 0, 0,
+                                app.viewport_width, app.viewport_height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        app.gl.bind_framebuffer(kFramebuffer, 0);
     } else {
-        glEnable(GL_SCISSOR_TEST);
-        for (const GlRect& rect : app.monitor_scissor_rects) {
-            glScissor(rect.x, rect.y, rect.width, rect.height);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-        }
-        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, app.viewport_width, app.viewport_height);
+        draw_fullscreen_scissored(app.monitor_scissor_rects);
     }
     SwapBuffers(app.device_context);
 
@@ -993,6 +1133,7 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
     }
     auto package = load_embedded_or_default_package();
     app.frame_limit = package.frame_limit;
+    app.render_scale = package.render_scale;
     apply_frame_limit(app);
     if (!create_program(app.gl, package.shader_source, app.program, error)) {
         return false;
@@ -1012,6 +1153,7 @@ bool initialize(HINSTANCE instance, AppState& app, std::string& error) {
 }
 
 void cleanup(AppState& app) {
+    destroy_render_target(app);
     delete_fullscreen_geometry(app.gl, app.geometry);
     if (app.program.id != 0 && app.gl.delete_program != nullptr) {
         app.gl.delete_program(app.program.id);

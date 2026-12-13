@@ -2,7 +2,9 @@
 
 #include "stscr/util/FileIo.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 namespace stscr::package {
@@ -11,7 +13,7 @@ namespace {
 
 constexpr std::array<char, 8> kPayloadMagic = {'S', 'T', 'S', 'C', 'R', 'P', 'K', 'G'};
 constexpr std::array<char, 8> kFooterMagic = {'S', 'T', 'S', 'C', 'R', 'F', 'T', 'R'};
-constexpr std::uint32_t kPackageVersion = 2;
+constexpr std::uint32_t kPackageVersion = 3;
 constexpr std::size_t kFooterSize = 16;
 
 void append_u32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
@@ -49,20 +51,31 @@ bool bytes_match(const std::vector<std::uint8_t>& bytes, std::size_t offset, con
     return std::memcmp(bytes.data() + offset, magic.data(), magic.size()) == 0;
 }
 
+float sanitize_render_scale(float scale) {
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        return 1.0f;
+    }
+    return std::clamp(scale, 0.25f, 1.0f);
+}
+
 std::vector<std::uint8_t> serialize_package(const ShaderPackage& package) {
     std::vector<std::uint8_t> payload;
-    payload.reserve(28 + package.shader_source.size());
+    payload.reserve(32 + package.shader_source.size());
     payload.insert(payload.end(), kPayloadMagic.begin(), kPayloadMagic.end());
     append_u32(payload, kPackageVersion);
     append_u64(payload, static_cast<std::uint64_t>(package.shader_source.size()));
     payload.insert(payload.end(), package.shader_source.begin(), package.shader_source.end());
     append_u32(payload, static_cast<std::uint32_t>(package.frame_limit.mode));
     append_u32(payload, package.frame_limit.target_fps);
+    std::uint32_t scale_bits = 0;
+    const float sanitized_scale = sanitize_render_scale(package.render_scale);
+    std::memcpy(&scale_bits, &sanitized_scale, sizeof(scale_bits));
+    append_u32(payload, scale_bits);
     return payload;
 }
 
 bool is_supported_version(std::uint32_t version) {
-    return version == 1 || version == 2;
+    return version >= 1 && version <= 3;
 }
 
 FrameLimitMode frame_limit_mode_from_u32(std::uint32_t value) {
@@ -161,9 +174,19 @@ PackageReadResult read_package_from_executable(const std::filesystem::path& exec
         package.frame_limit.mode = frame_limit_mode_from_u32(read_u32(bytes, cursor));
         cursor += 4;
         package.frame_limit.target_fps = read_u32(bytes, cursor);
+        cursor += 4;
         if (package.frame_limit.mode != FrameLimitMode::Fixed) {
             package.frame_limit.target_fps = 0;
         }
+    }
+    if (version >= 3) {
+        if (cursor + 4 > footer_offset) {
+            return {false, {}, "shader package render scale metadata is truncated"};
+        }
+        const std::uint32_t scale_bits = read_u32(bytes, cursor);
+        float scale = 1.0f;
+        std::memcpy(&scale, &scale_bits, sizeof(scale));
+        package.render_scale = sanitize_render_scale(scale);
     }
     return {true, std::move(package), {}};
 }

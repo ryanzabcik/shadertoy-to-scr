@@ -26,24 +26,22 @@
 #define time iTime
 
 const float kHorizonY = 0.657;
-const float kSkySteps = 16.0;
-const float kReflectionSteps = 8.0;
-const float kSkyOctaves = 4.0;
-const float kReflectionOctaves = 3.0;
+const float kSkySteps = 50.0;
+const float kReflectionSteps = 35.0;
 
 mat2 mm2(in float a){float c = cos(a), s = sin(a);return mat2(c,s,-s,c);}
 mat2 m2 = mat2(0.95534, 0.29552, -0.29552, 0.95534);
 float tri(in float x){return clamp(abs(fract(x)-.5),0.01,0.49);}
 vec2 tri2(in vec2 p){return vec2(tri(p.x)+tri(p.y),tri(p.y+tri(p.x)));}
 
-float triNoise2d(in vec2 p, in mat2 rot, float octaves)
+float triNoise2d(in vec2 p, in mat2 rot)
 {
     float z=1.8;
     float z2=2.5;
 	float rz = 0.;
     p *= mm2(p.x*0.06);
     vec2 bp = p;
-	for (float i=0.; i<octaves; i++ )
+	for (float i=0.; i<5.; i++ )
 	{
         vec2 dg = tri2(bp*1.85)*.75;
         dg *= rot;
@@ -57,34 +55,32 @@ float triNoise2d(in vec2 p, in mat2 rot, float octaves)
         rz += tri(p.x+tri(p.y))*z;
         p*= -m2;
 	}
-    float normScale = (octaves < 3.5) ? 30.8 : 29.5;
-    return clamp(1./pow(rz*normScale, 1.3),0.,.55);
+    return clamp(1./pow(rz*29., 1.3),0.,.55);
 }
 
 float hash21(in vec2 n){ return fract(sin(dot(n, vec2(12.9898, 4.1414))) * 43758.5453); }
-vec4 aurora(vec3 ro, vec3 rd, float steps, mat2 rot, float octaves)
+vec4 aurora(vec3 ro, vec3 rd, float steps, mat2 rot)
 {
     vec4 col = vec4(0);
     vec4 avgCol = vec4(0);
     float dither = 0.006*hash21(gl_FragCoord.xy);
     float invDenom = 1.0/(rd.y*2.+0.4);
     float stepScale = 50.0/steps;
-    float ditherScale = min(stepScale, 2.5);
-    float weight = exp2(-0.5*stepScale*0.065 - 2.5)*stepScale;
+    float weight = exp2(-2.5)*stepScale;
     float weightDecay = exp2(-stepScale*0.065);
     
     for(float s=0.;s<steps;s++)
     {
-        float i = (s + 0.5)*stepScale;
-        float of = dither*ditherScale*smoothstep(0.,15., i);
-        float pt = ((.8+i*sqrt(i)*.00135)-ro.y)*invDenom;
+        float i = s*stepScale;
+        float of = dither*smoothstep(0.,15., i);
+        float pt = ((.8+pow(i,1.4)*.002)-ro.y)*invDenom;
         pt -= of;
     	vec3 bpos = ro + pt*rd;
         vec2 p = bpos.zx;
-        float rzt = triNoise2d(p, rot, octaves);
+        float rzt = triNoise2d(p, rot);
         vec4 col2 = vec4(0,0,0, rzt);
         col2.rgb = (sin(1.-vec3(2.15,-.5, 1.2)+i*0.043)*0.5+0.5)*rzt;
-        avgCol =  mix(avgCol, col2, 0.65);
+        avgCol =  mix(avgCol, col2, .5);
         col += avgCol*weight*smoothstep(0.,5., i);
         weight *= weightDecay;
         
@@ -119,7 +115,7 @@ vec3 stars(in vec3 p)
     vec3 c = vec3(0.);
     float res = iResolution.x*1.;
     
-	for (float i=0.;i<3.;i++)
+	for (float i=0.;i<4.;i++)
     {
         vec3 q = fract(p*(.15*res))-0.5;
         vec3 id = floor(p*(.15*res));
@@ -160,7 +156,7 @@ void mainImage( out vec4 fragColor, in vec2 fragCoord )
     col = bg(rd)*fade;
     
     if (rd.y > 0.){
-        vec4 aur = smoothstep(0.,1.5,aurora(ro,rd,kSkySteps,auroraRot,kSkyOctaves))*fade;
+        vec4 aur = smoothstep(0.,1.5,aurora(ro,rd,kSkySteps,auroraRot))*fade;
         col += stars(rd);
         col = col*(1.-aur.a) + aur.rgb;
     }
@@ -168,10 +164,11 @@ void mainImage( out vec4 fragColor, in vec2 fragCoord )
     {
         rd.y = abs(rd.y);
         col = bg(rd)*fade*0.6;
-        vec4 aur = smoothstep(0.0,2.5,aurora(ro,rd,kReflectionSteps,auroraRot,kReflectionOctaves));
+        vec4 aur = smoothstep(0.0,2.5,aurora(ro,rd,kReflectionSteps,auroraRot));
+        col += stars(rd)*0.1;
         col = col*(1.-aur.a) + aur.rgb;
         vec3 pos = ro + ((0.5-ro.y)/rd.y)*rd;
-        float nz2 = triNoise2d(pos.xz*vec2(.5,.7), mat2(1.0), kReflectionOctaves);
+        float nz2 = triNoise2d(pos.xz*vec2(.5,.7), mat2(1.0));
         col += mix(vec3(0.2,0.25,0.5)*0.08,vec3(0.3,0.3,0.5)*0.7, nz2*0.4);
     }
     
