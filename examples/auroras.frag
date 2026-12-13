@@ -168,7 +168,7 @@ void mainImage( out vec4 fragColor, in vec2 fragCoord )
         col += stars(rd)*0.1;
         col = col*(1.-aur.a) + aur.rgb;
         vec3 pos = ro + ((0.5-ro.y)/rd.y)*rd;
-        float nz2 = triNoise2d(pos.xz*vec2(.5,.7), mat2(1.0));
+        float nz2 = triNoise2d((pos.xz+vec2(iTime/10.0,iTime/12.0))*vec2(0.5,0.7), mat2(1.0));
         col += mix(vec3(0.2,0.25,0.5)*0.08,vec3(0.3,0.3,0.5)*0.7, nz2*0.4);
     }
     
